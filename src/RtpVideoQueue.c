@@ -792,6 +792,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
             }
             else {
                 // Submit all FEC blocks to the depacketizer
+                connectionRecordCompleteFrameForConnectionStats();
                 submitCompletedFrame(queue);
 
                 // submitCompletedFrame() should have consumed all completed FEC data

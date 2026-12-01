@@ -969,6 +969,11 @@ bool LiPollNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeU
 void LiWakeWaitForVideoFrame(void);
 void LiCompleteVideoFrame(VIDEO_FRAME_HANDLE handle, int drStatus);
 
+// Opt-in for pull renderers that start after transport or are recreated while it runs.
+// Call only after video stream setup begins and before connection teardown.
+// While paused, no decode units are queued. Resuming waits for a fresh IDR.
+void LiSetPullVideoDecoderReady(bool ready);
+
 // This function returns the last reported HDR mode from the host PC.
 // See ConnListenerSetHdrMode() for more details.
 bool LiGetCurrentHostDisplayHdrMode(void);

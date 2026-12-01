@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "ConnectionFrameStats.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -118,8 +119,7 @@ static atomic_bool hdrEnabled;
 static SS_HDR_METADATA hdrMetadata;
 static PLT_MUTEX hdrMutex;
 
-static int intervalGoodFrameCount;
-static int intervalTotalFrameCount;
+static CONNECTION_FRAME_STATS intervalFrameStats;
 static uint64_t intervalStartTimeMs;
 static int lastIntervalLossPercentage;
 static int lastConnectionStatusUpdate;
@@ -367,8 +367,7 @@ int initializeControlStream(void) {
     lastGoodFrame = 0;
     lastSeenFrame = 0;
     disconnectPending = false;
-    intervalGoodFrameCount = 0;
-    intervalTotalFrameCount = 0;
+    connectionFrameStatsReset(&intervalFrameStats);
     intervalStartTimeMs = 0;
     lastIntervalLossPercentage = 0;
     lastConnectionStatusUpdate = CONN_STATUS_OKAY;
@@ -457,7 +456,6 @@ void connectionDetectedFrameLoss(uint32_t startFrame, uint32_t endFrame) {
 // and send ACK control message if the frame is LTR
 void connectionReceivedCompleteFrame(uint32_t frameIndex, bool frameIsLTR) {
     lastGoodFrame = frameIndex;
-    intervalGoodFrameCount++;
 
     if (frameIsLTR && IS_SUNSHINE() && isReferenceFrameInvalidationEnabled()) {
         // Queue LTR frame ACK control message
@@ -483,6 +481,10 @@ void connectionReceivedCompleteFrame(uint32_t frameIndex, bool frameIsLTR) {
     }
 }
 
+void connectionRecordCompleteFrameForConnectionStats(void) {
+    connectionFrameStatsRecordReceivedFrame(&intervalFrameStats);
+}
+
 void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
     // This is a Sunshine protocol extension
     if (!IS_SUNSHINE()) {
@@ -502,6 +504,10 @@ void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
 void connectionSawFrame(uint32_t frameIndex) {
     LC_ASSERT_VT(!isBefore32(frameIndex, lastSeenFrame));
 
+    if (frameIndex == lastSeenFrame) {
+        return;
+    }
+
     uint64_t now = PltGetMillis();
 
     // Suppress connection status warnings for the first sampling period
@@ -517,9 +523,9 @@ void connectionSawFrame(uint32_t frameIndex) {
     }
 
     if (now - intervalStartTimeMs >= CONN_STATUS_SAMPLE_PERIOD) {
-        if (intervalTotalFrameCount != 0) {
+        if (intervalFrameStats.expectedFrameCount != 0) {
             // Notify the client of connection status changes based on frame loss rate
-            int frameLossPercent = 100 - (intervalGoodFrameCount * 100) / intervalTotalFrameCount;
+            int frameLossPercent = connectionFrameStatsLossPercent(&intervalFrameStats);
             if (lastConnectionStatusUpdate != CONN_STATUS_POOR &&
                     (frameLossPercent >= CONN_IMMEDIATE_POOR_LOSS_RATE ||
                      (frameLossPercent >= CONN_CONSECUTIVE_POOR_LOSS_RATE && lastIntervalLossPercentage >= CONN_CONSECUTIVE_POOR_LOSS_RATE))) {
@@ -538,10 +544,10 @@ void connectionSawFrame(uint32_t frameIndex) {
 
         // Reset interval
         intervalStartTimeMs = now;
-        intervalGoodFrameCount = intervalTotalFrameCount = 0;
+        connectionFrameStatsReset(&intervalFrameStats);
     }
 
-    intervalTotalFrameCount += frameIndex - lastSeenFrame;
+    intervalFrameStats.expectedFrameCount += frameIndex - lastSeenFrame;
     lastSeenFrame = frameIndex;
 }
 

@@ -48,6 +48,7 @@ static uint64_t firstPacketReceiveTimeUs;
 static uint64_t firstPacketPresentationTime;
 static uint32_t firstPacketRtpTimestamp;
 static bool dropStatePending;
+static bool pullDecoderReady;
 static atomic_bool idrFrameProcessed;
 static PLT_MUTEX stateLock;
 
@@ -103,6 +104,7 @@ void initializeVideoDepacketizer(int pktSize) {
     firstPacketRtpTimestamp = 0;
     lastPacketPayloadLength = 0;
     dropStatePending = false;
+    pullDecoderReady = true;
     consecutiveFrameDrops = 0;
     atomic_store_explicit(&idrFrameProcessed, false, memory_order_relaxed);
     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
@@ -802,6 +804,32 @@ void requestDecoderRefresh(void) {
     LiRequestIdrFrame();
 }
 
+void LiSetPullVideoDecoderReady(bool ready) {
+    if (!(VideoCallbacks.capabilities & CAPABILITY_PULL_RENDERER)) {
+        return;
+    }
+
+    PltLockMutex(&stateLock);
+    if (pullDecoderReady == ready) {
+        PltUnlockMutex(&stateLock);
+        return;
+    }
+
+    pullDecoderReady = ready;
+    waitingForIdrFrame = true;
+    waitingForRefInvalFrame = false;
+    waitingForNextSuccessfulFrame = false;
+    consecutiveFrameDrops = 0;
+    dropStatePending = decodingFrame;
+    PLINKED_BLOCKING_QUEUE_ENTRY flushedEntries = LbqFlushQueueItems(&decodeUnitQueue);
+    PltUnlockMutex(&stateLock);
+
+    freeDecodeUnitList(flushedEntries);
+    if (ready) {
+        LiRequestIdrFrame();
+    }
+}
+
 // Return 1 if packet is the first one in the frame
 static bool isFirstPacket(uint8_t flags, uint8_t fecBlockNumber) {
     // Clear the picture data flag
@@ -1166,6 +1194,15 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
         // Move on to the next frame
         decodingFrame = false;
         nextFrameNumber = frameIndex + 1;
+
+        if (!pullDecoderReady) {
+            waitingForIdrFrame = true;
+            waitingForRefInvalFrame = false;
+            waitingForNextSuccessfulFrame = false;
+            dropStatePending = false;
+            cleanupFrameState();
+            return;
+        }
 
         // If this completed frame is itself an IDR frame, satisfy any concurrent
         // refresh request rather than discarding this IDR frame.

@@ -93,7 +93,7 @@ target_include_directories(moonlight-common-c SYSTEM PRIVATE
 target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
 
 # secure-desktop-stream: microphone framing test (OpenSSL builds only)
-option(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS "Build the secure-desktop-stream microphone framing test" OFF)
+option(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS "Build the secure-desktop-stream tests" OFF)
 if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
   add_executable(moonlight-common-c-sds-mic-test
     tests/sds_mic_test.c
@@ -118,4 +118,29 @@ if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
     ${CMAKE_CURRENT_SOURCE_DIR}/enet/include
   )
   add_test(NAME sds-hardening COMMAND moonlight-common-c-sds-hardening-test)
+
+  find_package(Threads REQUIRED)
+  add_executable(moonlight-common-c-pull-video-test
+    tests/pull_video_test.c
+    src/ByteBuffer.c
+    src/LinkedBlockingQueue.c
+    src/Platform.c
+    src/RtpVideoQueue.c
+    src/VideoDepacketizer.c
+    nanors/rs.c
+    nanors/deps/obl/oblas_common.c
+    nanors/deps/obl/oblas_lite.c
+  )
+  target_include_directories(moonlight-common-c-pull-video-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/nanors
+    ${CMAKE_CURRENT_SOURCE_DIR}/nanors/deps
+    ${CMAKE_CURRENT_SOURCE_DIR}/nanors/deps/obl
+  )
+  target_compile_definitions(moonlight-common-c-pull-video-test PRIVATE HAS_SOCKLEN_T)
+  target_link_libraries(moonlight-common-c-pull-video-test PRIVATE enet Threads::Threads)
+  if(WIN32)
+    target_link_libraries(moonlight-common-c-pull-video-test PRIVATE ws2_32 winmm)
+  endif()
+  add_test(NAME pull-video-startup COMMAND moonlight-common-c-pull-video-test)
 endif()
