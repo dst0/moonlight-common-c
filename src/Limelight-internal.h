@@ -144,6 +144,7 @@ void stopVideoStream(void);
 
 int initializeAudioStream(void);
 int notifyAudioPortNegotiationComplete(void);
+void stopAudioPingThread(void);
 void destroyAudioStream(void);
 int startAudioStream(void* audioContext, int arFlags);
 void stopAudioStream(void);
