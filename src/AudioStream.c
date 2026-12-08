@@ -102,11 +102,27 @@ int notifyAudioPortNegotiationComplete(void) {
     // drop the first 1 second of audio packets to catch up with the backlog.
     int err = PltCreateThread("AudioPing", AudioPingThreadProc, NULL, &udpPingThread);
     if (err != 0) {
+        closeSocket(rtpSocket);
+        rtpSocket = INVALID_SOCKET;
         return err;
     }
 
     pingThreadStarted = true;
     return 0;
+}
+
+// Stop the audio ping thread and close the RTP socket if active
+void stopAudioPingThread(void) {
+    if (rtpSocket != INVALID_SOCKET) {
+        if (pingThreadStarted) {
+            PltInterruptThread(&udpPingThread);
+            PltJoinThread(&udpPingThread);
+            pingThreadStarted = false;
+        }
+
+        closeSocket(rtpSocket);
+        rtpSocket = INVALID_SOCKET;
+    }
 }
 
 static void freePacketList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
@@ -124,17 +140,10 @@ static void freePacketList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
 
 // Tear down the audio stream once we're done with it
 void destroyAudioStream(void) {
-    if (rtpSocket != INVALID_SOCKET) {
-        if (pingThreadStarted) {
-            PltInterruptThread(&udpPingThread);
-            PltJoinThread(&udpPingThread);
-        }
-
-        closeSocket(rtpSocket);
-        rtpSocket = INVALID_SOCKET;
-    }
+    stopAudioPingThread();
 
     PltDestroyCryptoContext(audioDecryptionCtx);
+    audioDecryptionCtx = NULL;
     freePacketList(LbqDestroyLinkedBlockingQueue(&packetQueue));
     RtpaCleanupQueue(&rtpAudioQueue);
 }

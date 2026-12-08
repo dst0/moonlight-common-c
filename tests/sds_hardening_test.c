@@ -44,6 +44,7 @@ typedef struct _MOCK_RTSP_CFG {
     int sawAnnounce;
     int sawPlay;
     int sawPlaintext;
+    int failVideoSetup;
 } MOCK_RTSP_CFG;
 
 static void writeBe32(uint32_t v, void* out) {
@@ -158,9 +159,13 @@ static void mockRtspServerThread(void* context) {
                                "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: ABCDEF;timeout=90\r\nTransport: %s\r\n\r\n",
                                cfg->audioTransport);
         } else if (strncmp(plain, "SETUP streamid=video", 20) == 0) {
-            respLen = snprintf(resp, sizeof(resp),
-                               "RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: ABCDEF\r\nTransport: %s\r\n\r\n",
-                               cfg->videoTransport);
+            if (cfg->failVideoSetup) {
+                respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 500 Internal Server Error\r\nCSeq: 4\r\n\r\n");
+            } else {
+                respLen = snprintf(resp, sizeof(resp),
+                                   "RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: ABCDEF\r\nTransport: %s\r\n\r\n",
+                                   cfg->videoTransport);
+            }
         } else if (strncmp(plain, "SETUP streamid=control", 22) == 0) {
             respLen = snprintf(resp, sizeof(resp),
                                "RTSP/1.0 200 OK\r\nCSeq: 5\r\nSession: ABCDEF\r\nTransport: %s\r\n\r\n",
@@ -280,21 +285,24 @@ static void testFailClosedPlaintextRtsp(void) {
     CHECK(performRtspHandshake(&info) == -1);
 }
 
-static void testFailClosedPartialStreamEncryption(void) {
+static void runMockHandshake(uint32_t encryptionSupported, const char* audioTransport,
+                             const char* videoTransport, const char* controlTransport,
+                             int failVideoSetup, int expectedSuccess) {
     MOCK_RTSP_CFG cfg;
     PLT_THREAD thread;
     SERVER_INFORMATION info;
     char url[64];
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO; // missing SS_ENC_AUDIO
-    cfg.audioTransport = "unicast;server_port=48000";
-    cfg.videoTransport = "unicast;server_port=47998";
-    cfg.controlTransport = "unicast;server_port=47999";
+    cfg.encryptionSupported = encryptionSupported;
+    cfg.audioTransport = audioTransport;
+    cfg.videoTransport = videoTransport;
+    cfg.controlTransport = controlTransport;
+    cfg.failVideoSetup = failVideoSetup;
     initMockServer(&cfg);
 
     setupTestGlobals(cfg.port);
-    CHECK(PltCreateThread("rtsp-mock-fail", mockRtspServerThread, &cfg, &thread) == 0);
+    CHECK(PltCreateThread("rtsp-mock", mockRtspServerThread, &cfg, &thread) == 0);
 
     snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
     memset(&info, 0, sizeof(info));
@@ -303,8 +311,14 @@ static void testFailClosedPartialStreamEncryption(void) {
     info.serverCodecModeSupport = SCM_H264;
     info.rtspSessionUrl = url;
 
-    CHECK(performRtspHandshake(&info) != 0);
-    CHECK(cfg.sawAnnounce == 0);
+    if (expectedSuccess) {
+        CHECK(performRtspHandshake(&info) == 0);
+        CHECK(cfg.sawAnnounce == 1);
+        CHECK(cfg.sawPlay == 1);
+    } else {
+        CHECK(performRtspHandshake(&info) != 0);
+        CHECK(cfg.sawAnnounce == 0);
+    }
     CHECK(cfg.sawPlaintext == 0);
 
     atomic_store(&cfg.stop, true);
@@ -312,40 +326,54 @@ static void testFailClosedPartialStreamEncryption(void) {
     close(cfg.listenFd);
 }
 
+static void testFailClosedPartialStreamEncryption(void) {
+    CHECK(initializeAudioStream() == 0);
+    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO, // missing SS_ENC_AUDIO
+                     "unicast;server_port=48000",
+                     "unicast;server_port=47998",
+                     "unicast;server_port=47999",
+                     0, 0);
+    destroyAudioStream();
+}
+
 static void testFullEncryptionAndTransportPorts(void) {
-    MOCK_RTSP_CFG cfg;
-    PLT_THREAD thread;
-    SERVER_INFORMATION info;
-    char url[64];
-
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO;
-    cfg.audioTransport = "unicast;server_port=80";          // invalid (< 1024) -> falls back to 48000
-    cfg.videoTransport = "unicast;server_port=48100abc";    // invalid suffix -> falls back to 47998
-    cfg.controlTransport = "unicast;server_port=48123;source=127.0.0.1"; // valid -> 48123
-    initMockServer(&cfg);
-
-    setupTestGlobals(cfg.port);
-    CHECK(PltCreateThread("rtsp-mock-ok", mockRtspServerThread, &cfg, &thread) == 0);
-
-    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
-    memset(&info, 0, sizeof(info));
-    info.address = "127.0.0.1";
-    info.serverInfoAppVersion = "7.1.431.-1";
-    info.serverCodecModeSupport = SCM_H264;
-    info.rtspSessionUrl = url;
-
-    CHECK(performRtspHandshake(&info) == 0);
-    CHECK(cfg.sawAnnounce == 1);
-    CHECK(cfg.sawPlay == 1);
-    CHECK(cfg.sawPlaintext == 0);
+    CHECK(initializeAudioStream() == 0);
+    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
+                     "unicast;server_port=80",          // invalid (< 1024) -> falls back to 48000
+                     "unicast;server_port=48100abc",    // invalid suffix -> falls back to 47998
+                     "unicast;server_port=48123;source=127.0.0.1", // valid -> 48123
+                     0, 1);
     CHECK(AudioPortNumber == 48000);
     CHECK(VideoPortNumber == 47998);
     CHECK(ControlPortNumber == 48123);
+    destroyAudioStream();
+}
 
-    atomic_store(&cfg.stop, true);
-    PltJoinThread(&thread);
-    close(cfg.listenFd);
+static void testBackToBackRtspHandshakes(void) {
+    // First handshake fails after SETUP streamid=audio (so AudioPing was started),
+    // then immediately performs a second handshake without reinitializing AudioStream,
+    // verifying performRtspHandshake() tears down AudioPing on error.
+    CHECK(initializeAudioStream() == 0);
+    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
+                     "unicast;server_port=48000",
+                     "unicast;server_port=47998",
+                     "unicast;server_port=47999",
+                     1, 0);
+    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
+                     "unicast;server_port=48000",
+                     "unicast;server_port=47998",
+                     "unicast;server_port=47999",
+                     0, 1);
+    destroyAudioStream();
+
+    // Third handshake after full destroyAudioStream() -> initializeAudioStream() cycle.
+    CHECK(initializeAudioStream() == 0);
+    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
+                     "unicast;server_port=48000",
+                     "unicast;server_port=47998",
+                     "unicast;server_port=47999",
+                     0, 1);
+    destroyAudioStream();
 }
 
 static void testResolveHostNameNumericOnly(void) {
@@ -373,13 +401,16 @@ static void testLiStopConnectionZerosSecrets(void) {
 }
 
 int main(void) {
-    PltTicksInit();
+    CHECK(initializePlatform() == 0);
 
     testFailClosedPlaintextRtsp();
     testFailClosedPartialStreamEncryption();
     testFullEncryptionAndTransportPorts();
+    testBackToBackRtspHandshakes();
     testResolveHostNameNumericOnly();
     testLiStopConnectionZerosSecrets();
+
+    cleanupPlatform();
 
     if (failures != 0) {
         fprintf(stderr, "sds_hardening_test: %d failure(s)\n", failures);

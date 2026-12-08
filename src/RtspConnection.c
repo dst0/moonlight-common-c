@@ -1227,6 +1227,32 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
 
         freeMessage(&response);
+
+        // Fail closed before SETUP / AudioPing if the host cannot satisfy full stream encryption.
+        {
+            uint32_t expectedEncryption = 0;
+            if (IS_SUNSHINE()) {
+                if (EncryptionFeaturesSupported & SS_ENC_CONTROL_V2) {
+                    expectedEncryption |= SS_ENC_CONTROL_V2;
+                }
+                if (((EncryptionFeaturesSupported & SS_ENC_VIDEO) && (StreamConfig.encryptionFlags & ENCFLG_VIDEO)) ||
+                    ((EncryptionFeaturesRequested & SS_ENC_VIDEO) && !(StreamConfig.encryptionFlags & ENCFLG_VIDEO))) {
+                    expectedEncryption |= SS_ENC_VIDEO;
+                }
+                if (((EncryptionFeaturesSupported & SS_ENC_AUDIO) && (StreamConfig.encryptionFlags & ENCFLG_AUDIO)) ||
+                    ((EncryptionFeaturesRequested & SS_ENC_AUDIO) && !(StreamConfig.encryptionFlags & ENCFLG_AUDIO))) {
+                    expectedEncryption |= SS_ENC_AUDIO;
+                }
+            }
+            if (!APP_VERSION_AT_LEAST(7, 1, 431) ||
+                (expectedEncryption & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) !=
+                    (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) {
+                Limelog("Refusing RTSP handshake without full stream encryption (supported=0x%x, requested=0x%x)\n",
+                        EncryptionFeaturesSupported, EncryptionFeaturesRequested);
+                ret = -1;
+                goto Exit;
+            }
+        }
     }
 
     {
@@ -1274,7 +1300,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Let the audio stream know the port number is now finalized.
         // NB: This is needed because audio stream init happens before RTSP,
         // which is not the case for the video stream.
-        notifyAudioPortNegotiationComplete();
+        ret = notifyAudioPortNegotiationComplete();
+        if (ret != 0) {
+            Limelog("Audio port negotiation notification failed: %d\n", ret);
+            freeMessage(&response);
+            goto Exit;
+        }
 
         sessionId = getOptionContent(response.options, "Session");
 
@@ -1493,6 +1524,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     ret = 0;
 
 Exit:
+    if (ret != 0) {
+        // Stop the audio ping thread if RTSP SETUP started it before a later failure,
+        // so direct callers do not leak the ping thread or socket.
+        stopAudioPingThread();
+    }
+
     // Cleanup the ENet stuff
     if (useEnet) {
         if (peer != NULL) {
