@@ -421,6 +421,8 @@ static void testBackToBackRtspHandshakes(void) {
     CHECK(ControlPortNumber == 0);
     CHECK(!MicStreamNegotiated);
     CHECK(MicPortNumber == 0);
+    CHECK(LiGetHostFeatureFlags() == 0);
+    CHECK(NegotiatedVideoFormat == 0);
 
     // 3. Retry directly again WITHOUT setupTestGlobals() and succeed end-to-end.
     runMockHandshakeEx(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO, 0,

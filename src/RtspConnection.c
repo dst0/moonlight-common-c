@@ -1123,6 +1123,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP OPTIONS request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1143,11 +1144,13 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP DESCRIBE request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
         if (!response.payload) {
             Limelog("RTSP DESCRIBE no content in response\n");
+            freeMessage(&response);
             ret = -1;
             goto Exit;
         }
@@ -1223,6 +1226,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Parse the Opus surround parameters out of the RTSP DESCRIBE response.
         ret = parseOpusConfigurations(&response);
         if (ret != 0) {
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1275,6 +1279,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP SETUP streamid=audio request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1360,6 +1365,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP SETUP streamid=video request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1402,6 +1408,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP SETUP streamid=control request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1455,6 +1462,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP ANNOUNCE request failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1476,6 +1484,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP PLAY failed: %d\n",
                 response.message.response.statusCode);
             ret = response.message.response.statusCode;
+            freeMessage(&response);
             goto Exit;
         }
 
@@ -1496,6 +1505,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                 Limelog("RTSP PLAY streamid=video failed: %d\n",
                     response.message.response.statusCode);
                 ret = response.message.response.statusCode;
+                freeMessage(&response);
                 goto Exit;
             }
 
@@ -1516,6 +1526,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                 Limelog("RTSP PLAY streamid=audio failed: %d\n",
                     response.message.response.statusCode);
                 ret = response.message.response.statusCode;
+                freeMessage(&response);
                 goto Exit;
             }
 
@@ -1530,15 +1541,23 @@ Exit:
     if (ret != 0) {
         // Stop the audio ping thread and clear partially negotiated RTSP stream globals
         // so direct callers neither leak the ping thread/socket nor trip Debug
-        // LC_ASSERT(*PortNumber == 0) or stale microphone flags on retry.
+        // LC_ASSERT(*PortNumber == 0) or stale feature/microphone flags on retry.
         stopAudioPingThread();
         hasSessionId = false;
+        SunshineFeatureFlags = 0;
+        NegotiatedVideoFormat = 0;
+        ReferenceFrameInvalidationSupported = false;
+        EncryptionFeaturesSupported = 0;
+        EncryptionFeaturesRequested = 0;
+        EncryptionFeaturesEnabled = 0;
+        HighQualitySurroundSupported = false;
+        memset(&NormalQualityOpusConfig, 0, sizeof(NormalQualityOpusConfig));
+        memset(&HighQualityOpusConfig, 0, sizeof(HighQualityOpusConfig));
         AudioPortNumber = 0;
         VideoPortNumber = 0;
         ControlPortNumber = 0;
         ControlConnectData = 0;
         AudioEncryptionEnabled = false;
-        EncryptionFeaturesEnabled = 0;
         memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
         memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
         MicStreamNegotiated = false;
