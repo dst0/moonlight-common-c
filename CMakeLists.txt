@@ -109,15 +109,17 @@ if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
   enable_testing()
   add_test(NAME sds-mic-framing COMMAND moonlight-common-c-sds-mic-test)
 
-  add_executable(moonlight-common-c-sds-hardening-test
-    tests/sds_hardening_test.c
-  )
-  target_link_libraries(moonlight-common-c-sds-hardening-test PRIVATE moonlight-common-c enet ${OPENSSL_CRYPTO_LIBRARY})
-  target_include_directories(moonlight-common-c-sds-hardening-test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/enet/include
-  )
-  add_test(NAME sds-hardening COMMAND moonlight-common-c-sds-hardening-test)
+  if(NOT WIN32)
+    add_executable(moonlight-common-c-sds-hardening-test
+      tests/sds_hardening_test.c
+    )
+    target_link_libraries(moonlight-common-c-sds-hardening-test PRIVATE moonlight-common-c enet ${OPENSSL_CRYPTO_LIBRARY})
+    target_include_directories(moonlight-common-c-sds-hardening-test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/enet/include
+    )
+    add_test(NAME sds-hardening COMMAND moonlight-common-c-sds-hardening-test)
+  endif()
 
   find_package(Threads REQUIRED)
   add_executable(moonlight-common-c-pull-video-test

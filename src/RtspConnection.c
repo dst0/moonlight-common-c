@@ -1311,6 +1311,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
         if (sessionId == NULL) {
             Limelog("RTSP SETUP streamid=audio is missing session attribute\n");
+            freeMessage(&response);
             ret = -1;
             goto Exit;
         }
@@ -1323,6 +1324,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         sessionToken = strtok_r(sessionId, ";", &strtokCtx);
         if (sessionToken == NULL || sessionToken[0] == '\0') {
             Limelog("RTSP SETUP streamid=audio has malformed session attribute\n");
+            freeMessage(&response);
             ret = -1;
             goto Exit;
         }
@@ -1330,6 +1332,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         sessionIdString = strdup(sessionToken);
         if (sessionIdString == NULL) {
             Limelog("Failed to duplicate session ID string\n");
+            freeMessage(&response);
             ret = -1;
             goto Exit;
         }
@@ -1525,9 +1528,22 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
 Exit:
     if (ret != 0) {
-        // Stop the audio ping thread if RTSP SETUP started it before a later failure,
-        // so direct callers do not leak the ping thread or socket.
+        // Stop the audio ping thread and clear partially negotiated RTSP stream globals
+        // so direct callers neither leak the ping thread/socket nor trip Debug
+        // LC_ASSERT(*PortNumber == 0) or stale microphone flags on retry.
         stopAudioPingThread();
+        hasSessionId = false;
+        AudioPortNumber = 0;
+        VideoPortNumber = 0;
+        ControlPortNumber = 0;
+        ControlConnectData = 0;
+        AudioEncryptionEnabled = false;
+        EncryptionFeaturesEnabled = 0;
+        memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+        memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
+        MicStreamNegotiated = false;
+        MicPortNumber = 0;
+        memset(&MicPingPayload, 0, sizeof(MicPingPayload));
     }
 
     // Cleanup the ENet stuff

@@ -5,6 +5,7 @@
 //  - key/IV zeroing in LiStopConnection()
 #include "Limelight-internal.h"
 #include "Rtsp.h"
+#include "SdsMic.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,6 +37,7 @@ typedef struct _ENC_RTSP_HDR {
 typedef struct _MOCK_RTSP_CFG {
     int listenFd;
     uint16_t port;
+    uint32_t featureFlags;
     uint32_t encryptionSupported;
     const char* audioTransport;
     const char* videoTransport;
@@ -44,7 +46,9 @@ typedef struct _MOCK_RTSP_CFG {
     int sawAnnounce;
     int sawPlay;
     int sawPlaintext;
+    int sawMicSetup;
     int failVideoSetup;
+    int failAnnounce;
 } MOCK_RTSP_CFG;
 
 static void writeBe32(uint32_t v, void* out) {
@@ -150,9 +154,10 @@ static void mockRtspServerThread(void* context) {
             respLen = snprintf(resp, sizeof(resp),
                                "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"
                                "sprop-parameter-sets=AAAAAU\r\n"
-                               "a=x-ss-general.featureFlags:0\r\n"
+                               "a=x-ss-general.featureFlags:%u\r\n"
                                "a=x-ss-general.encryptionSupported:%u\r\n"
                                "a=x-ss-general.encryptionRequested:0\r\n",
+                               cfg->featureFlags,
                                cfg->encryptionSupported);
         } else if (strncmp(plain, "SETUP streamid=audio", 20) == 0) {
             respLen = snprintf(resp, sizeof(resp),
@@ -170,12 +175,22 @@ static void mockRtspServerThread(void* context) {
             respLen = snprintf(resp, sizeof(resp),
                                "RTSP/1.0 200 OK\r\nCSeq: 5\r\nSession: ABCDEF\r\nTransport: %s\r\n\r\n",
                                cfg->controlTransport);
+        } else if (strncmp(plain, "SETUP streamid=mic", 18) == 0) {
+            cfg->sawMicSetup = 1;
+            respLen = snprintf(resp, sizeof(resp),
+                               "RTSP/1.0 200 OK\r\nCSeq: 6\r\nSession: ABCDEF\r\n"
+                               "Transport: unicast;server_port=48010\r\n"
+                               "X-SS-Ping-Payload: 0123456789ABCDEF\r\n\r\n");
         } else if (strncmp(plain, "ANNOUNCE ", 9) == 0) {
             cfg->sawAnnounce = 1;
-            respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n");
+            if (cfg->failAnnounce) {
+                respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 500 Internal Server Error\r\nCSeq: 7\r\n\r\n");
+            } else {
+                respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: 7\r\n\r\n");
+            }
         } else if (strncmp(plain, "PLAY ", 5) == 0) {
             cfg->sawPlay = 1;
-            respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: 7\r\n\r\n");
+            respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: 8\r\n\r\n");
         }
         free(plain);
 
@@ -226,7 +241,7 @@ static void initMockServer(MOCK_RTSP_CFG* cfg) {
     cfg->port = ntohs(addr.sin_port);
 }
 
-static void setupTestGlobals(uint16_t port) {
+static void retargetMockServerPort(uint16_t port) {
     struct sockaddr_in* sin = (struct sockaddr_in*)&RemoteAddr;
 
     memset(&RemoteAddr, 0, sizeof(RemoteAddr));
@@ -234,16 +249,23 @@ static void setupTestGlobals(uint16_t port) {
     sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sin->sin_port = htons(port);
     AddrLen = sizeof(struct sockaddr_in);
+    RtspPortNumber = port;
+}
+
+static void setupTestGlobals(uint16_t port) {
+    retargetMockServerPort(port);
 
     AppVersionQuad[0] = 7;
     AppVersionQuad[1] = 1;
     AppVersionQuad[2] = 431;
     AppVersionQuad[3] = -1;
 
-    RtspPortNumber = port;
     AudioPortNumber = 0;
     VideoPortNumber = 0;
     ControlPortNumber = 0;
+    MicStreamNegotiated = false;
+    MicPortNumber = 0;
+    memset(&MicPingPayload, 0, sizeof(MicPingPayload));
     ConnectionInterrupted = false;
 
     memset(&StreamConfig, 0, sizeof(StreamConfig));
@@ -285,23 +307,32 @@ static void testFailClosedPlaintextRtsp(void) {
     CHECK(performRtspHandshake(&info) == -1);
 }
 
-static void runMockHandshake(uint32_t encryptionSupported, const char* audioTransport,
-                             const char* videoTransport, const char* controlTransport,
-                             int failVideoSetup, int expectedSuccess) {
+static void runMockHandshakeEx(uint32_t encryptionSupported, uint32_t featureFlags,
+                               const char* audioTransport, const char* videoTransport,
+                               const char* controlTransport, int failVideoSetup,
+                               int failAnnounce, int resetGlobals, int enableMic,
+                               int expectedSuccess, int* outSawMicSetup) {
     MOCK_RTSP_CFG cfg;
     PLT_THREAD thread;
     SERVER_INFORMATION info;
     char url[64];
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.featureFlags = featureFlags;
     cfg.encryptionSupported = encryptionSupported;
     cfg.audioTransport = audioTransport;
     cfg.videoTransport = videoTransport;
     cfg.controlTransport = controlTransport;
     cfg.failVideoSetup = failVideoSetup;
+    cfg.failAnnounce = failAnnounce;
     initMockServer(&cfg);
 
-    setupTestGlobals(cfg.port);
+    if (resetGlobals) {
+        setupTestGlobals(cfg.port);
+    } else {
+        retargetMockServerPort(cfg.port);
+    }
+    StreamConfig.enableMicrophone = enableMic ? true : false;
     CHECK(PltCreateThread("rtsp-mock", mockRtspServerThread, &cfg, &thread) == 0);
 
     snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
@@ -317,13 +348,26 @@ static void runMockHandshake(uint32_t encryptionSupported, const char* audioTran
         CHECK(cfg.sawPlay == 1);
     } else {
         CHECK(performRtspHandshake(&info) != 0);
-        CHECK(cfg.sawAnnounce == 0);
+        if (!failAnnounce) {
+            CHECK(cfg.sawAnnounce == 0);
+        }
+        CHECK(cfg.sawPlay == 0);
     }
     CHECK(cfg.sawPlaintext == 0);
+    if (outSawMicSetup != NULL) {
+        *outSawMicSetup = cfg.sawMicSetup;
+    }
 
     atomic_store(&cfg.stop, true);
     PltJoinThread(&thread);
     close(cfg.listenFd);
+}
+
+static void runMockHandshake(uint32_t encryptionSupported, const char* audioTransport,
+                             const char* videoTransport, const char* controlTransport,
+                             int failVideoSetup, int expectedSuccess) {
+    runMockHandshakeEx(encryptionSupported, 0, audioTransport, videoTransport,
+                       controlTransport, failVideoSetup, 0, 1, 0, expectedSuccess, NULL);
 }
 
 static void testFailClosedPartialStreamEncryption(void) {
@@ -350,23 +394,47 @@ static void testFullEncryptionAndTransportPorts(void) {
 }
 
 static void testBackToBackRtspHandshakes(void) {
-    // First handshake fails after SETUP streamid=audio (so AudioPing was started),
-    // then immediately performs a second handshake without reinitializing AudioStream,
-    // verifying performRtspHandshake() tears down AudioPing on error.
+    int sawMicSetup = 0;
+
+    // 1. Fail after SETUP streamid=audio (AudioPing started, AudioPortNumber set),
+    //    without resetting negotiated globals afterwards.
     CHECK(initializeAudioStream() == 0);
-    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
-                     "unicast;server_port=48000",
-                     "unicast;server_port=47998",
-                     "unicast;server_port=47999",
-                     1, 0);
-    runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
-                     "unicast;server_port=48000",
-                     "unicast;server_port=47998",
-                     "unicast;server_port=47999",
-                     0, 1);
+    runMockHandshakeEx(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO, 0,
+                       "unicast;server_port=48000",
+                       "unicast;server_port=47998",
+                       "unicast;server_port=47999",
+                       1, 0, 1, 0, 0, NULL);
+    CHECK(AudioPortNumber == 0);
+    CHECK(VideoPortNumber == 0);
+    CHECK(ControlPortNumber == 0);
+
+    // 2. Retry directly WITHOUT setupTestGlobals(), negotiate audio+video+control+mic,
+    //    then fail on ANNOUNCE and verify all ports + mic negotiation state roll back.
+    runMockHandshakeEx(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO, LI_FF_SDS_MIC,
+                       "unicast;server_port=48000",
+                       "unicast;server_port=47998",
+                       "unicast;server_port=47999",
+                       0, 1, 0, 1, 0, &sawMicSetup);
+    CHECK(sawMicSetup == 1);
+    CHECK(AudioPortNumber == 0);
+    CHECK(VideoPortNumber == 0);
+    CHECK(ControlPortNumber == 0);
+    CHECK(!MicStreamNegotiated);
+    CHECK(MicPortNumber == 0);
+
+    // 3. Retry directly again WITHOUT setupTestGlobals() and succeed end-to-end.
+    runMockHandshakeEx(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO, 0,
+                       "unicast;server_port=48000",
+                       "unicast;server_port=47998",
+                       "unicast;server_port=47999",
+                       0, 0, 0, 0, 1, NULL);
+    CHECK(AudioPortNumber == 48000);
+    CHECK(VideoPortNumber == 47998);
+    CHECK(ControlPortNumber == 47999);
+    CHECK(!MicStreamNegotiated);
     destroyAudioStream();
 
-    // Third handshake after full destroyAudioStream() -> initializeAudioStream() cycle.
+    // 4. Fourth handshake after full destroyAudioStream() -> initializeAudioStream() cycle.
     CHECK(initializeAudioStream() == 0);
     runMockHandshake(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO,
                      "unicast;server_port=48000",
