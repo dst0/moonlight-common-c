@@ -1,0 +1,17 @@
+name: PII Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pii-audit:
+    uses: dst0/secure-desktop-stream/.github/workflows/reusable-pii-audit.yml@main
+    with:
+      base_sha: "94c65fd364d17b223f00a8763c9a5d94a66cb8dd"
+    secrets: inherit
