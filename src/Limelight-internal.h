@@ -127,6 +127,7 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
 void flushInputOnControlStream(void);
 bool isControlDataInTransit(void);
 
+void resetNegotiatedRtspState(void);
 int performRtspHandshake(PSERVER_INFORMATION serverInfo);
 
 void initializeVideoDepacketizer(int pktSize);

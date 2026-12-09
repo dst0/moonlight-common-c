@@ -995,18 +995,41 @@ static void setupMicrophoneStream(void) {
     freeMessage(&response);
 }
 
+void resetNegotiatedRtspState(void) {
+    hasSessionId = false;
+    SunshineFeatureFlags = 0;
+    NegotiatedVideoFormat = 0;
+    ReferenceFrameInvalidationSupported = false;
+    EncryptionFeaturesSupported = 0;
+    EncryptionFeaturesRequested = 0;
+    EncryptionFeaturesEnabled = 0;
+    HighQualitySurroundSupported = false;
+    HighQualitySurroundEnabled = false;
+    AudioPacketDuration = 0;
+    memset(&NormalQualityOpusConfig, 0, sizeof(NormalQualityOpusConfig));
+    memset(&HighQualityOpusConfig, 0, sizeof(HighQualityOpusConfig));
+    AudioPortNumber = 0;
+    VideoPortNumber = 0;
+    ControlPortNumber = 0;
+    ControlConnectData = 0;
+    AudioEncryptionEnabled = false;
+    memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+    memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
+    resetMicNegotiationState();
+}
+
 // Perform RTSP Handshake with the streaming server machine as part of the connection process
 int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     int ret;
+    int initialPacketSize = StreamConfig.packetSize;
 
     LC_ASSERT(RtspPortNumber != 0);
 
     // Initialize global state
+    resetNegotiatedRtspState();
     useEnet = (AppVersionQuad[0] >= 5) && (AppVersionQuad[0] <= 7) && (AppVersionQuad[2] < 404);
     currentSeqNumber = 1;
-    hasSessionId = false;
     controlStreamId = APP_VERSION_AT_LEAST(7, 1, 431) ? "streamid=control/13/0" : "streamid=control/1/0";
-    AudioEncryptionEnabled = false;
     encryptedRtspEnabled = serverInfo->rtspSessionUrl != NULL &&
             strncmp(serverInfo->rtspSessionUrl, "rtspenc://", strlen("rtspenc://")) == 0;
     if (!encryptedRtspEnabled) {
@@ -1083,15 +1106,15 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Create a client that can use 1 outgoing connection and 1 channel
         client = enet_host_create(RemoteAddr.ss_family, NULL, 1, 1, 0, 0);
         if (client == NULL) {
-            return -1;
+            ret = -1;
+            goto Exit;
         }
 
         // Connect to the host
         peer = enet_host_connect(client, &address, 1, 0);
         if (peer == NULL) {
-            enet_host_destroy(client);
-            client = NULL;
-            return -1;
+            ret = -1;
+            goto Exit;
         }
 
         // Wait for the connect to complete
@@ -1100,9 +1123,8 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             Limelog("RTSP: Failed to connect to UDP port %u: error %d\n", RtspPortNumber, LastSocketFail());
             enet_peer_reset(peer);
             peer = NULL;
-            enet_host_destroy(client);
-            client = NULL;
-            return -1;
+            ret = -1;
+            goto Exit;
         }
 
         // Ensure the connect verify ACK is sent immediately
@@ -1543,26 +1565,8 @@ Exit:
         // so direct callers neither leak the ping thread/socket nor trip Debug
         // LC_ASSERT(*PortNumber == 0) or stale feature/microphone flags on retry.
         stopAudioPingThread();
-        hasSessionId = false;
-        SunshineFeatureFlags = 0;
-        NegotiatedVideoFormat = 0;
-        ReferenceFrameInvalidationSupported = false;
-        EncryptionFeaturesSupported = 0;
-        EncryptionFeaturesRequested = 0;
-        EncryptionFeaturesEnabled = 0;
-        HighQualitySurroundSupported = false;
-        memset(&NormalQualityOpusConfig, 0, sizeof(NormalQualityOpusConfig));
-        memset(&HighQualityOpusConfig, 0, sizeof(HighQualityOpusConfig));
-        AudioPortNumber = 0;
-        VideoPortNumber = 0;
-        ControlPortNumber = 0;
-        ControlConnectData = 0;
-        AudioEncryptionEnabled = false;
-        memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
-        memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
-        MicStreamNegotiated = false;
-        MicPortNumber = 0;
-        memset(&MicPingPayload, 0, sizeof(MicPingPayload));
+        resetNegotiatedRtspState();
+        StreamConfig.packetSize = initialPacketSize;
     }
 
     // Cleanup the ENet stuff

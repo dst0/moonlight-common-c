@@ -57,6 +57,7 @@ extern uint16_t MicPortNumber;
 extern SS_PING MicPingPayload;
 extern bool MicStreamNegotiated;
 
+void resetMicNegotiationState(void);
 void initializeMicStream(void);
 int startMicStream(void);
 void stopMicStream(void);

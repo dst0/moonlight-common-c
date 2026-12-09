@@ -54,10 +54,14 @@ static void sdsMicPingThreadProc(void* context) {
     }
 }
 
-void initializeMicStream(void) {
+void resetMicNegotiationState(void) {
     MicPortNumber = 0;
     memset(&MicPingPayload, 0, sizeof(MicPingPayload));
     MicStreamNegotiated = false;
+}
+
+void initializeMicStream(void) {
+    resetMicNegotiationState();
 
     micSocket = INVALID_SOCKET;
     micPingThreadStarted = false;

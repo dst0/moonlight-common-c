@@ -305,6 +305,29 @@ static void testFailClosedPlaintextRtsp(void) {
     AppVersionQuad[2] = 400;
     info.rtspSessionUrl = "rtspenc://127.0.0.1:48010";
     CHECK(performRtspHandshake(&info) == -1);
+
+    // Pre-existing dirty negotiated state must be cleared even when the handshake fails early.
+    AppVersionQuad[2] = 431;
+    AudioPortNumber = 48000;
+    VideoPortNumber = 47998;
+    ControlPortNumber = 47999;
+    NegotiatedVideoFormat = VIDEO_FORMAT_H264;
+    HighQualitySurroundEnabled = true;
+    AudioPacketDuration = 10;
+    SunshineFeatureFlags = LI_FF_SDS_MIC;
+    MicStreamNegotiated = true;
+    MicPortNumber = 48002;
+    info.rtspSessionUrl = "rtsp://127.0.0.1:48010";
+    CHECK(performRtspHandshake(&info) == -1);
+    CHECK(AudioPortNumber == 0);
+    CHECK(VideoPortNumber == 0);
+    CHECK(ControlPortNumber == 0);
+    CHECK(NegotiatedVideoFormat == 0);
+    CHECK(!HighQualitySurroundEnabled);
+    CHECK(AudioPacketDuration == 0);
+    CHECK(SunshineFeatureFlags == 0);
+    CHECK(!MicStreamNegotiated);
+    CHECK(MicPortNumber == 0);
 }
 
 static void runMockHandshakeEx(uint32_t encryptionSupported, uint32_t featureFlags,
@@ -423,6 +446,9 @@ static void testBackToBackRtspHandshakes(void) {
     CHECK(MicPortNumber == 0);
     CHECK(LiGetHostFeatureFlags() == 0);
     CHECK(NegotiatedVideoFormat == 0);
+    CHECK(!HighQualitySurroundEnabled);
+    CHECK(AudioPacketDuration == 0);
+    CHECK(StreamConfig.packetSize == 1392);
 
     // 3. Retry directly again WITHOUT setupTestGlobals() and succeed end-to-end.
     runMockHandshakeEx(SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO, 0,
@@ -433,6 +459,7 @@ static void testBackToBackRtspHandshakes(void) {
     CHECK(AudioPortNumber == 48000);
     CHECK(VideoPortNumber == 47998);
     CHECK(ControlPortNumber == 47999);
+    CHECK(StreamConfig.packetSize == 1392 - (int)sizeof(ENC_VIDEO_HEADER));
     CHECK(!MicStreamNegotiated);
     destroyAudioStream();
 

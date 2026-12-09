@@ -279,14 +279,10 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     ListenerCallbacks.connectionTerminated = ClInternalConnectionTerminated;
 
     memset(&LocalAddr, 0, sizeof(LocalAddr));
-    NegotiatedVideoFormat = 0;
+    resetNegotiatedRtspState();
     memcpy(&StreamConfig, streamConfig, sizeof(StreamConfig));
     RemoteAddrString = strdup(serverInfo->address);
 
-    // The values in RTSP SETUP will be used to populate these.
-    VideoPortNumber = 0;
-    ControlPortNumber = 0;
-    AudioPortNumber = 0;
     initializeMicStream();
 
     // Parse RTSP port number from RTSP session URL

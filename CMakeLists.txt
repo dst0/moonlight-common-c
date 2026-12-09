@@ -109,11 +109,10 @@ if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
   if(MSVC)
     target_compile_options(moonlight-common-c-sds-mic-test PRIVATE /W3 /wd4100 /wd4232 /wd5105 /WX /experimental:c11atomics)
   endif()
-  if("${BUILD_TYPE}" STREQUAL "XDEBUG")
-    target_compile_definitions(moonlight-common-c-sds-mic-test PRIVATE LC_DEBUG)
-  else()
-    target_compile_definitions(moonlight-common-c-sds-mic-test PRIVATE NDEBUG)
-  endif()
+  target_compile_definitions(moonlight-common-c-sds-mic-test PRIVATE
+    $<$<CONFIG:Debug>:LC_DEBUG>
+    $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+  )
   enable_testing()
   add_test(NAME sds-mic-framing COMMAND moonlight-common-c-sds-mic-test)
 
@@ -126,11 +125,10 @@ if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/enet/include
     )
-    if("${BUILD_TYPE}" STREQUAL "XDEBUG")
-      target_compile_definitions(moonlight-common-c-sds-hardening-test PRIVATE LC_DEBUG)
-    else()
-      target_compile_definitions(moonlight-common-c-sds-hardening-test PRIVATE NDEBUG)
-    endif()
+    target_compile_definitions(moonlight-common-c-sds-hardening-test PRIVATE
+      $<$<CONFIG:Debug>:LC_DEBUG>
+      $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+    )
     add_test(NAME sds-hardening COMMAND moonlight-common-c-sds-hardening-test)
   endif()
 
@@ -156,11 +154,10 @@ if(MOONLIGHT_COMMON_C_BUILD_SDS_TESTS AND NOT USE_MBEDTLS)
   if(MSVC)
     target_compile_options(moonlight-common-c-pull-video-test PRIVATE /W3 /wd4100 /wd4232 /wd5105 /WX /experimental:c11atomics)
   endif()
-  if("${BUILD_TYPE}" STREQUAL "XDEBUG")
-    target_compile_definitions(moonlight-common-c-pull-video-test PRIVATE LC_DEBUG)
-  else()
-    target_compile_definitions(moonlight-common-c-pull-video-test PRIVATE NDEBUG)
-  endif()
+  target_compile_definitions(moonlight-common-c-pull-video-test PRIVATE
+    $<$<CONFIG:Debug>:LC_DEBUG>
+    $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+  )
   target_link_libraries(moonlight-common-c-pull-video-test PRIVATE enet Threads::Threads)
   if(WIN32)
     target_link_libraries(moonlight-common-c-pull-video-test PRIVATE ws2_32 winmm)
