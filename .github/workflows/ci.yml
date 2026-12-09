@@ -5,6 +5,7 @@ on:
   pull_request:
     branches:
       - master
+      - main
     types:
       - opened
       - synchronize
@@ -30,28 +31,37 @@ jobs:
             cmake_args: -A ARM64
           - os: macos-latest
             build_target: macos
-            cmake_args: -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl
+            cmake_args: -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl -DMOONLIGHT_COMMON_C_BUILD_SDS_TESTS=ON
+            run_tests: true
           - os: ubuntu-latest
             cc: clang
             cxx: clang++
+            cmake_args: -DCMAKE_C_COMPILER=clang -DMOONLIGHT_COMMON_C_BUILD_SDS_TESTS=ON
+            run_tests: true
           - os: ubuntu-latest
             cc: gcc
             cxx: g++
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DMOONLIGHT_COMMON_C_BUILD_SDS_TESTS=ON
+            run_tests: true
           - os: ubuntu-24.04-arm
             cc: clang
             cxx: clang++
+            cmake_args: -DCMAKE_C_COMPILER=clang -DMOONLIGHT_COMMON_C_BUILD_SDS_TESTS=ON
+            run_tests: true
           - os: ubuntu-24.04-arm
             cc: gcc
             cxx: g++
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DMOONLIGHT_COMMON_C_BUILD_SDS_TESTS=ON
+            run_tests: true
           - os: ubuntu-latest
             cc: clang
             cxx: clang++
-            cmake_args: -DUSE_MBEDTLS=ON
+            cmake_args: -DCMAKE_C_COMPILER=clang -DUSE_MBEDTLS=ON
             prebuild_cmd: sudo apt install -y libmbedtls-dev
           - os: ubuntu-latest
             cc: gcc
             cxx: g++
-            cmake_args: -DUSE_MBEDTLS=ON
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DUSE_MBEDTLS=ON
             prebuild_cmd: sudo apt install -y libmbedtls-dev
     runs-on: ${{ matrix.os }}
     name: Build
@@ -72,8 +82,18 @@ jobs:
           cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Debug -B build_debug -S .
           cmake --build build_debug --config Debug
 
+      - name: Test Debug
+        if: matrix.run_tests
+        run: |
+          ctest --test-dir build_debug --build-config Debug --output-on-failure
+
       - name: Build Release
         run: |
           mkdir build_release
           cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Release -B build_release -S .
           cmake --build build_release --config Release
+
+      - name: Test Release
+        if: matrix.run_tests
+        run: |
+          ctest --test-dir build_release --build-config Release --output-on-failure

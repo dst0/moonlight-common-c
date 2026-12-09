@@ -134,6 +134,7 @@ int main(void) {
     expectFrame(67, FRAME_TYPE_IDR);
     CHECK(transportFrames == 67 && completeFrames == 4);
     RtpvCleanupQueue(&rtpQueue);
+    stopVideoDepacketizer();
     destroyVideoDepacketizer();
 
     initializeVideoDepacketizer(1024);
@@ -142,6 +143,7 @@ int main(void) {
     expectFrame(1, FRAME_TYPE_IDR);
     CHECK(idrRequests == 2);
     RtpvCleanupQueue(&rtpQueue);
+    stopVideoDepacketizer();
     destroyVideoDepacketizer();
     return EXIT_SUCCESS;
 }
