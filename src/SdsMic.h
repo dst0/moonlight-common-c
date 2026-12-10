@@ -21,6 +21,7 @@
 #define SDS_MIC_TAG_SIZE         16
 #define SDS_MIC_IV_SIZE          12
 #define SDS_MIC_KEY_SIZE         16
+#define SDS_MIC_KEY_SIZE_AES256  32
 #define SDS_MIC_MAX_DATAGRAM     1400
 #define SDS_MIC_MAX_OPUS_LENGTH  (SDS_MIC_MAX_DATAGRAM - SDS_MIC_HEADER_SIZE - SDS_MIC_TAG_SIZE)
 
@@ -47,6 +48,11 @@ int sdsMicEncryptPacket(PPLT_CRYPTO_CONTEXT ctx, const unsigned char key[SDS_MIC
                         uint32_t sequence, uint32_t timestamp,
                         const unsigned char* opusData, int opusLength,
                         unsigned char* out, int outCapacity);
+
+int sdsMicEncryptPacketEx(PPLT_CRYPTO_CONTEXT ctx, const unsigned char* key, int keyLength,
+                          uint32_t sequence, uint32_t timestamp,
+                          const unsigned char* opusData, int opusLength,
+                          unsigned char* out, int outCapacity);
 
 // Advances the 48 kHz timestamp for the next frame. elapsedMs is the wall-clock time
 // since the previous frame was sent (ignored for the first frame).

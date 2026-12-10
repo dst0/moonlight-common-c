@@ -186,27 +186,67 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
 
     int dataLength = packet->header.size - sizeof(*rtp);
     if (AudioEncryptionEnabled) {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL) {
+            return;
+        }
+
         // We must have room for the AES padding which may be written to the buffer
         unsigned char decryptedOpusData[ROUND_TO_PKCS7_PADDED_LEN(MAX_PACKET_SIZE)];
-        unsigned char iv[16] = { 0 };
 
         LC_ASSERT(dataLength <= MAX_PACKET_SIZE);
 
-        // The IV is the avkeyid (equivalent to the rikeyid) +
-        // the RTP sequence number, in big endian.
-        uint32_t ivSeq = BE32(avRiKeyId + rtp->sequenceNumber);
+        if (EncryptionFeaturesEnabled & SS_ENC_AUDIO_GCM) {
+            unsigned char iv[12] = { 0 };
+            uint32_t ivSeq = BE32(avRiKeyId + rtp->sequenceNumber);
 
-        memcpy(iv, &ivSeq, sizeof(ivSeq));
+            if (dataLength <= 16) {
+                Limelog("Rejecting truncated GCM audio packet (sequence number: %u)\n", rtp->sequenceNumber);
+                return;
+            }
 
-        if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
-                               (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                               iv, sizeof(iv),
-                               NULL, 0,
-                               (unsigned char*)(rtp + 1), dataLength,
-                               decryptedOpusData, &dataLength)) {
-            Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
-            LC_ASSERT_VT(false);
-            return;
+            memcpy(iv, &ivSeq, sizeof(ivSeq));
+            iv[10] = (unsigned char)'H';
+            iv[11] = (unsigned char)'A';
+
+            int cipherLength = dataLength - 16;
+            if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_GCM, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
+                                   (unsigned char*)activeKey, keyLen,
+                                   iv, sizeof(iv),
+                                   (unsigned char*)(rtp + 1), 16,
+                                   ((unsigned char*)(rtp + 1)) + 16, cipherLength,
+                                   decryptedOpusData, &dataLength)) {
+                Limelog("Failed to GCM-decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
+                LC_ASSERT_VT(false);
+                return;
+            }
+        }
+        else {
+            unsigned char iv[16] = { 0 };
+
+            // Reject legacy CBC audio when CNSA 2.0 is required
+            if (StreamConfig.requireCnsa2) {
+                Limelog("Refusing legacy CBC audio packet when CNSA 2.0 is required\n");
+                return;
+            }
+
+            // The IV is the avkeyid (equivalent to the rikeyid) +
+            // the RTP sequence number, in big endian.
+            uint32_t ivSeq = BE32(avRiKeyId + rtp->sequenceNumber);
+
+            memcpy(iv, &ivSeq, sizeof(ivSeq));
+
+            if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
+                                   (unsigned char*)activeKey, keyLen,
+                                   iv, sizeof(iv),
+                                   NULL, 0,
+                                   (unsigned char*)(rtp + 1), dataLength,
+                                   decryptedOpusData, &dataLength)) {
+                Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
+                LC_ASSERT_VT(false);
+                return;
+            }
         }
 
         if (dataLength == 0) {

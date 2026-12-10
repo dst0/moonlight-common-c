@@ -161,10 +161,16 @@ void destroyInputStream(void) {
 
 static int encryptData(unsigned char* plaintext, int plaintextLen,
                        unsigned char* ciphertext, int* ciphertextLen) {
+    int keyLen = 0;
+    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    if (activeKey == NULL) {
+        return -1;
+    }
+
     // Starting in Gen 7, AES GCM is used for encryption
     if (AppVersionQuad[0] >= 7) {
         if (!PltEncryptMessage(cryptoContext, ALGORITHM_AES_GCM, 0,
-                               (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
+                               (unsigned char*)activeKey, keyLen,
                                currentAesIv, sizeof(currentAesIv),
                                ciphertext, 16,
                                plaintext, plaintextLen,
@@ -177,6 +183,11 @@ static int encryptData(unsigned char* plaintext, int plaintextLen,
         return 0;
     }
     else {
+        // Refuse legacy unauthenticated AES-CBC input when CNSA 2.0 is required
+        if (StreamConfig.requireCnsa2) {
+            return -1;
+        }
+
         // PKCS7 padding may need to be added in-place, so we must copy this into a buffer
         // that can safely be modified.
         unsigned char paddedData[ROUND_TO_PKCS7_PADDED_LEN(MAX_INPUT_PACKET_SIZE)];
@@ -186,7 +197,7 @@ static int encryptData(unsigned char* plaintext, int plaintextLen,
         // Prior to Gen 7, 128-bit AES CBC is used for encryption with each message padded
         // to the block size to ensure messages are not delayed within the cipher.
         return PltEncryptMessage(cryptoContext, ALGORITHM_AES_CBC, CIPHER_FLAG_PAD_TO_BLOCK_SIZE,
-                                 (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
+                                 (unsigned char*)activeKey, keyLen,
                                  currentAesIv, sizeof(currentAesIv),
                                  NULL, 0,
                                  paddedData, plaintextLen,

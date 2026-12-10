@@ -219,8 +219,11 @@ static void VideoReceiveThreadProc(void* context) {
             }
 
             // Replay detection is handled by the check above and in the RtpFecQueue
-            if (!PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
-                                   (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
+            int keyLen = 0;
+            const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+            if (activeKey == NULL ||
+                !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
+                                   (unsigned char*)activeKey, keyLen,
                                    encHeader->iv, sizeof(encHeader->iv),
                                    encHeader->tag, sizeof(encHeader->tag),
                                    ((unsigned char*)(encHeader + 1)), err - sizeof(ENC_VIDEO_HEADER), // The ciphertext is after the header

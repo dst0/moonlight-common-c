@@ -41,6 +41,9 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char* outputData, int* outputDataLength) {
 #ifdef USE_PSA_CRYPTO
     if (algorithm == ALGORITHM_AES_GCM) {
+        if (keyLength != 16 && keyLength != 32) {
+            return false;
+        }
         LC_ASSERT(tag != NULL);
         LC_ASSERT(tagLength > 0);
 
@@ -97,6 +100,9 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         return true;
     }
     else if (algorithm == ALGORITHM_AES_CBC) {
+        if (keyLength != 16) {
+            return false;
+        }
         psa_algorithm_t alg = (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) ? PSA_ALG_CBC_NO_PADDING : PSA_ALG_CBC_PKCS7;
 
         LC_ASSERT(tag == NULL);
@@ -173,16 +179,19 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         return false;
     }
 #else
-    LC_ASSERT(keyLength == 16);
+    if (keyLength != 16 && keyLength != 32) {
+        return false;
+    }
 
     if (algorithm == ALGORITHM_AES_GCM) {
         LC_ASSERT(tag != NULL);
         LC_ASSERT(tagLength > 0);
 
         if (!ctx->initialized || (flags & CIPHER_FLAG_RESET_IV)) {
+            const EVP_CIPHER* cipher = (keyLength == 32) ? EVP_aes_256_gcm() : EVP_aes_128_gcm();
             // Perform a full initialization. This codepath also allows
             // us to change the IV length if required.
-            if (EVP_EncryptInit_ex(ctx->ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+            if (EVP_EncryptInit_ex(ctx->ctx, cipher, NULL, NULL, NULL) != 1) {
                 return false;
             }
 
@@ -205,6 +214,9 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         }
     }
     else if (algorithm == ALGORITHM_AES_CBC) {
+        if (keyLength != 16) {
+            return false;
+        }
         LC_ASSERT(tag == NULL);
         LC_ASSERT(tagLength == 0);
 
@@ -380,6 +392,9 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
 
 #ifdef USE_PSA_CRYPTO
     if (algorithm == ALGORITHM_AES_GCM) {
+        if (keyLength != 16 && keyLength != 32) {
+            return false;
+        }
         LC_ASSERT(tag != NULL);
         LC_ASSERT(tagLength > 0);
 
@@ -435,6 +450,9 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         return true;
     }
     else if (algorithm == ALGORITHM_AES_CBC) {
+        if (keyLength != 16) {
+            return false;
+        }
         LC_ASSERT(tag == NULL);
         LC_ASSERT(tagLength == 0);
 
@@ -504,16 +522,19 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         return false;
     }
 #else
-    LC_ASSERT(keyLength == 16);
+    if (keyLength != 16 && keyLength != 32) {
+        return false;
+    }
 
     if (algorithm == ALGORITHM_AES_GCM) {
         LC_ASSERT(tag != NULL);
         LC_ASSERT(tagLength > 0);
 
         if (!ctx->initialized || (flags & CIPHER_FLAG_RESET_IV)) {
+            const EVP_CIPHER* cipher = (keyLength == 32) ? EVP_aes_256_gcm() : EVP_aes_128_gcm();
             // Perform a full initialization. This codepath also allows
             // us to change the IV length if required.
-            if (EVP_DecryptInit_ex(ctx->ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+            if (EVP_DecryptInit_ex(ctx->ctx, cipher, NULL, NULL, NULL) != 1) {
                 return false;
             }
 
@@ -536,6 +557,9 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         }
     }
     else if (algorithm == ALGORITHM_AES_CBC) {
+        if (keyLength != 16) {
+            return false;
+        }
         LC_ASSERT(tag == NULL);
         LC_ASSERT(tagLength == 0);
 
@@ -602,7 +626,7 @@ bool PltEncryptMessageAead(PPLT_CRYPTO_CONTEXT ctx,
                            unsigned char* tag, int tagLength,
                            const unsigned char* inputData, int inputDataLength,
                            unsigned char* outputData, int* outputDataLength) {
-    if (ctx == NULL || key == NULL || keyLength != 16 ||
+    if (ctx == NULL || key == NULL || (keyLength != 16 && keyLength != 32) ||
             iv == NULL || ivLength <= 0 || tag == NULL || tagLength <= 0 ||
             aadLength < 0 || (aadLength > 0 && aad == NULL) ||
             inputDataLength < 0 || (inputDataLength > 0 && inputData == NULL) ||
@@ -666,12 +690,13 @@ bool PltEncryptMessageAead(PPLT_CRYPTO_CONTEXT ctx,
 #else
     int len;
 
-    if (keyLength != 16) {
+    if (keyLength != 16 && keyLength != 32) {
         return false;
     }
 
     if (!ctx->initialized) {
-        if (EVP_EncryptInit_ex(ctx->ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1 ||
+        const EVP_CIPHER* cipher = (keyLength == 32) ? EVP_aes_256_gcm() : EVP_aes_128_gcm();
+        if (EVP_EncryptInit_ex(ctx->ctx, cipher, NULL, NULL, NULL) != 1 ||
                 EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_IVLEN, ivLength, NULL) != 1 ||
                 EVP_EncryptInit_ex(ctx->ctx, NULL, NULL, key, iv) != 1) {
             return false;

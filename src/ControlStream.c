@@ -650,12 +650,19 @@ static bool encryptControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, PNVC
 
     LC_ASSERT(ivSize <= (int)sizeof(iv));
     LC_ASSERT(ivSize == 12 || ivSize == 16);
-    return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                             (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                             iv, ivSize,
-                             (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
-                             (unsigned char*)packet, encryptedSize,
-                             ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
+    {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL) {
+            return false;
+        }
+        return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
+                                 (unsigned char*)activeKey, keyLen,
+                                 iv, ivSize,
+                                 (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
+                                 (unsigned char*)packet, encryptedSize,
+                                 ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
+    }
 }
 
 static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket, PNVCTL_ENET_PACKET_HEADER_V1 packet, unsigned int payloadLength) {
@@ -674,12 +681,19 @@ static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encP
 
     LC_ASSERT(ivSize <= (int)sizeof(iv));
     LC_ASSERT(ivSize == 12 || ivSize == 16);
-    return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                             (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                             iv, ivSize,
-                             (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
-                             (unsigned char*)packet, encryptedSize,
-                             ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
+    {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL) {
+            return false;
+        }
+        return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
+                                 (unsigned char*)activeKey, keyLen,
+                                 iv, ivSize,
+                                 (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
+                                 (unsigned char*)packet, encryptedSize,
+                                 ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
+    }
 }
 
 // Caller must free() *packet on success!!!
@@ -717,15 +731,20 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
 
     LC_ASSERT(ivSize <= (int)sizeof(iv));
     LC_ASSERT(ivSize == 12 || ivSize == 16);
-    if (!PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
-                           (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                           iv, ivSize,
-                           (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
-                           ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
-                           (unsigned char*)*packet, &plaintextLength)) {
-        free(*packet);
-        *packet = NULL;
-        return false;
+    {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL ||
+            !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
+                               (unsigned char*)activeKey, keyLen,
+                               iv, ivSize,
+                               (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
+                               ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
+                               (unsigned char*)*packet, &plaintextLength)) {
+            free(*packet);
+            *packet = NULL;
+            return false;
+        }
     }
 
     // Now we do an in-place V2 to V1 header conversion, so our existing parsing code doesn't have to change.
@@ -771,15 +790,20 @@ static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_P
 
     LC_ASSERT(ivSize <= (int)sizeof(iv));
     LC_ASSERT(ivSize == 12 || ivSize == 16);
-    if (!PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
-                           (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                           iv, ivSize,
-                           (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
-                           ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
-                           (unsigned char*)*packet, &plaintextLength)) {
-        free(*packet);
-        *packet = NULL;
-        return false;
+    {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL ||
+            !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
+                               (unsigned char*)activeKey, keyLen,
+                               iv, ivSize,
+                               (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
+                               ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
+                               (unsigned char*)*packet, &plaintextLength)) {
+            free(*packet);
+            *packet = NULL;
+            return false;
+        }
     }
 
     // Jumbo packets contain NVCTL_ENET_PACKET_HEADER_V1 and payload directly,

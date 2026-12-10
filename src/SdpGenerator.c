@@ -300,6 +300,17 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_AUDIO;
         }
 
+        // Negotiate AES-256-GCM and authenticated AES-GCM audio when supported by host
+        if ((EncryptionFeaturesSupported & SS_ENC_AES_256_GCM) &&
+                StreamConfig.remoteInputAesKeyLength == 32) {
+            EncryptionFeaturesEnabled |= SS_ENC_AES_256_GCM;
+        }
+
+        if ((EncryptionFeaturesSupported & SS_ENC_AUDIO_GCM) &&
+                (EncryptionFeaturesEnabled & SS_ENC_AUDIO)) {
+            EncryptionFeaturesEnabled |= SS_ENC_AUDIO_GCM;
+        }
+
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, EncryptionFeaturesEnabled);
         err |= addAttributeString(&optionHead, "x-ss-general.encryptionEnabled", payloadStr);
 

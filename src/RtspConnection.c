@@ -137,12 +137,21 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
     encryptedMessage->typeAndLength = BE32(ENCRYPTED_RTSP_BIT | plaintextLen);
     encryptedMessage->sequenceNumber = BE32(encryptionSequenceNumber);
 
-    success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                                (uint8_t*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                                iv, sizeof(iv),
-                                encryptedMessage->tag, sizeof(encryptedMessage->tag),
-                                (uint8_t*)serializedMessage, plaintextLen,
-                                (uint8_t*)(encryptedMessage + 1), messageLen);
+    {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL) {
+            free(serializedMessage);
+            free(encryptedMessage);
+            return NULL;
+        }
+        success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
+                                    (uint8_t*)activeKey, keyLen,
+                                    iv, sizeof(iv),
+                                    encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                    (uint8_t*)serializedMessage, plaintextLen,
+                                    (uint8_t*)(encryptedMessage + 1), messageLen);
+    }
     free(serializedMessage);
 
     if (!success) {
@@ -214,12 +223,20 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
             return false;
         }
 
-        success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0, 0, seq,
-                                    (uint8_t*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                                    iv, sizeof(iv),
-                                    encryptedMessage->tag, sizeof(encryptedMessage->tag),
-                                    (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
-                                    (uint8_t*)decryptedMessage, &decryptedMessageLen);
+        {
+            int keyLen = 0;
+            const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+            if (activeKey == NULL) {
+                free(decryptedMessage);
+                return false;
+            }
+            success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0, 0, seq,
+                                        (uint8_t*)activeKey, keyLen,
+                                        iv, sizeof(iv),
+                                        encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                        (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
+                                        (uint8_t*)decryptedMessage, &decryptedMessageLen);
+        }
         if (!success) {
             Limelog("Failed to decrypt RTSP response\n");
             free(decryptedMessage);
@@ -669,6 +686,21 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
                  (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO) || !AudioEncryptionEnabled)) {
             Limelog("Refusing RTSP ANNOUNCE without full stream encryption (enabled=0x%x, audio=%d)\n",
                     EncryptionFeaturesEnabled, AudioEncryptionEnabled ? 1 : 0);
+            goto FreeMessage;
+        }
+
+        if (StreamConfig.remoteInputAesKeyLength == 32 &&
+                !(EncryptionFeaturesEnabled & SS_ENC_AES_256_GCM)) {
+            Limelog("Refusing RTSP ANNOUNCE: 256-bit key configured without SS_ENC_AES_256_GCM\n");
+            goto FreeMessage;
+        }
+
+        if (StreamConfig.requireCnsa2 &&
+                (StreamConfig.remoteInputAesKeyLength != 32 ||
+                 (EncryptionFeaturesEnabled & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM)) !=
+                 (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM))) {
+            Limelog("Refusing RTSP ANNOUNCE: CNSA 2.0 required (enabled=0x%x, keyLen=%d)\n",
+                    EncryptionFeaturesEnabled, StreamConfig.remoteInputAesKeyLength);
             goto FreeMessage;
         }
 

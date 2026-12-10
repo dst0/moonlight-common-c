@@ -49,10 +49,33 @@ extern uint32_t SunshineFeatureFlags;
 #define SS_ENC_CONTROL_V2 0x01
 #define SS_ENC_VIDEO 0x02
 #define SS_ENC_AUDIO 0x04
+#define SS_ENC_AES_256_GCM 0x08
+#define SS_ENC_AUDIO_GCM 0x10
 
 extern uint32_t EncryptionFeaturesSupported;
 extern uint32_t EncryptionFeaturesRequested;
 extern uint32_t EncryptionFeaturesEnabled;
+
+static inline const unsigned char* pltResolveActiveAesKey(const STREAM_CONFIGURATION* cfg, int* outKeyLength) {
+    if (cfg->remoteInputAesKeyLength == 32) {
+        if (outKeyLength != NULL) {
+            *outKeyLength = 32;
+        }
+        return cfg->remoteInputAesKey256;
+    }
+    if (cfg->requireCnsa2) {
+        if (outKeyLength != NULL) {
+            *outKeyLength = 0;
+        }
+        return NULL;
+    }
+    if (outKeyLength != NULL) {
+        *outKeyLength = (int)sizeof(cfg->remoteInputAesKey);
+    }
+    return (const unsigned char*)cfg->remoteInputAesKey;
+}
+
+#define pltGetActiveAesKey(outKeyLength) pltResolveActiveAesKey(&StreamConfig, (outKeyLength))
 
 // ENet channel ID values
 #define CTRL_CHANNEL_GENERIC      0x00
