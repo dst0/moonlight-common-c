@@ -172,6 +172,11 @@ void stopAudioPingThread(void);
 void destroyAudioStream(void);
 int startAudioStream(void* audioContext, int arFlags);
 void stopAudioStream(void);
+bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
+                           const unsigned char* key, int keyLen,
+                           const unsigned char* payload, int payloadLen,
+                           bool* hasCounter, uint64_t* maxCounter,
+                           unsigned char* outPlain, int* outLen);
 
 int initializeInputStream(void);
 void destroyInputStream(void);

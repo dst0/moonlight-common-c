@@ -278,8 +278,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_CONTROL_V2;
         }
 
-        // If video encryption is supported by the host and desired by the client, use it
-        if ((EncryptionFeaturesSupported & SS_ENC_VIDEO) && (StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
+        // If video encryption is supported by the host and desired by the client (or mandated by CNSA 2.0), use it
+        if ((EncryptionFeaturesSupported & SS_ENC_VIDEO) &&
+                ((StreamConfig.encryptionFlags & ENCFLG_VIDEO) || StreamConfig.requireCnsa2)) {
             EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
         }
         else if ((EncryptionFeaturesRequested & SS_ENC_VIDEO) && !(StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
@@ -289,8 +290,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
         }
 
-        // If audio encryption is supported by the host and desired by the client, use it
-        if ((EncryptionFeaturesSupported & SS_ENC_AUDIO) && (StreamConfig.encryptionFlags & ENCFLG_AUDIO)) {
+        // If audio encryption is supported by the host and desired by the client (or mandated by CNSA 2.0), use it
+        if ((EncryptionFeaturesSupported & SS_ENC_AUDIO) &&
+                ((StreamConfig.encryptionFlags & ENCFLG_AUDIO) || StreamConfig.requireCnsa2)) {
             EncryptionFeaturesEnabled |= SS_ENC_AUDIO;
         }
         else if ((EncryptionFeaturesRequested & SS_ENC_AUDIO) && !(StreamConfig.encryptionFlags & ENCFLG_AUDIO)) {
@@ -311,6 +313,16 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_AUDIO_GCM;
         }
 
+        if (StreamConfig.requireCnsa2) {
+            const uint32_t cnsa2Required =
+                SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+            if (StreamConfig.remoteInputAesKeyLength != 32 ||
+                    (EncryptionFeaturesEnabled & cnsa2Required) != cnsa2Required) {
+                Limelog("Failing closed in SDP generation: CNSA 2.0 requirements not met\n");
+                err = -1;
+            }
+        }
+
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, EncryptionFeaturesEnabled);
         err |= addAttributeString(&optionHead, "x-ss-general.encryptionEnabled", payloadStr);
 
@@ -328,6 +340,10 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         } else {
             err |= addAttributeString(&optionHead, "x-ss-video[0].intraRefresh", "0");
         }
+    }
+    else if (StreamConfig.requireCnsa2) {
+        Limelog("Failing closed in SDP generation: CNSA 2.0 requires Sunshine host\n");
+        err = -1;
     }
 
     snprintf(payloadStr, sizeof(payloadStr), "%d", StreamConfig.width);

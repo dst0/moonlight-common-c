@@ -495,9 +495,13 @@ static void testCnsa2DowngradeRejected(void) {
     SERVER_INFORMATION info;
     char url[64];
 
+    CHECK(initializeAudioStream() == 0);
     memset(&cfg, 0, sizeof(cfg));
     // Host omits SS_ENC_AES_256_GCM and SS_ENC_AUDIO_GCM (attempting downgrade to 128-bit / CBC audio)
     cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
     initMockServer(&cfg);
 
     setupTestGlobals(cfg.port);
@@ -505,6 +509,7 @@ static void testCnsa2DowngradeRejected(void) {
         StreamConfig.remoteInputAesKey256[i] = (unsigned char)(0x30 + i);
     }
     StreamConfig.remoteInputAesKeyLength = 32;
+    StreamConfig.encryptionFlags = ENCFLG_NONE;
     StreamConfig.requireCnsa2 = true;
 
     CHECK(PltCreateThread("rtsp-mock-cnsa2-dg", mockRtspServerThread, &cfg, &thread) == 0);
@@ -522,6 +527,7 @@ static void testCnsa2DowngradeRejected(void) {
     atomic_store(&cfg.stop, true);
     PltJoinThread(&thread);
     close(cfg.listenFd);
+    destroyAudioStream();
     LiStopConnection();
 }
 
@@ -531,9 +537,13 @@ static void testCnsa2FullEncryptionAccepted(void) {
     SERVER_INFORMATION info;
     char url[64];
 
+    CHECK(initializeAudioStream() == 0);
     memset(&cfg, 0, sizeof(cfg));
     cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
                               SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
     initMockServer(&cfg);
 
     setupTestGlobals(cfg.port);
@@ -541,6 +551,7 @@ static void testCnsa2FullEncryptionAccepted(void) {
         StreamConfig.remoteInputAesKey256[i] = (unsigned char)(0x30 + i);
     }
     StreamConfig.remoteInputAesKeyLength = 32;
+    StreamConfig.encryptionFlags = ENCFLG_NONE; // omit client flags; requireCnsa2 must enforce video+audio automatically
     StreamConfig.requireCnsa2 = true;
 
     CHECK(PltCreateThread("rtsp-mock-cnsa2-ok", mockRtspServerThread, &cfg, &thread) == 0);
@@ -561,6 +572,7 @@ static void testCnsa2FullEncryptionAccepted(void) {
     atomic_store(&cfg.stop, true);
     PltJoinThread(&thread);
     close(cfg.listenFd);
+    destroyAudioStream();
     LiStopConnection();
 }
 
@@ -615,6 +627,80 @@ static void testAes256GcmRoundTripTamperAndReplay(void) {
     PltDestroyCryptoContext(decCtx);
 }
 
+static void testAudioGcmMonotonicNonceAndReplayProtection(void) {
+    unsigned char key256[32];
+    for (int i = 0; i < 32; i++) {
+        key256[i] = (unsigned char)(0x50 + i);
+    }
+
+    PPLT_CRYPTO_CONTEXT enc = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec = PltCreateCryptoContext(1);
+    CHECK(enc != NULL);
+    CHECK(dec != NULL);
+
+    uint64_t counters[6] = { 0ULL, 65536ULL, 65535ULL, 0x80000000ULL, 0xFFFFFFFFULL, 0x100000000ULL + 600ULL };
+    unsigned char nonces[6][12];
+    unsigned char pkt[6][128];
+    int pktLen[6];
+    const unsigned char pt[] = "opus-audio-frame-cnsa2";
+    const int ptLen = (int)(sizeof(pt) - 1);
+
+    for (int idx = 0; idx < 6; idx++) {
+        uint64_t c = counters[idx];
+        memset(nonces[idx], 0, 12);
+        for (int b = 0; b < 8; b++) {
+            nonces[idx][b] = (unsigned char)(c >> (56 - b * 8));
+        }
+        nonces[idx][10] = (unsigned char)'H';
+        nonces[idx][11] = (unsigned char)'A';
+        memcpy(pkt[idx], nonces[idx], 8);
+        int ctLen = 0;
+        CHECK(PltEncryptMessage(enc, ALGORITHM_AES_GCM, 0, key256, sizeof(key256),
+                                nonces[idx], 12, pkt[idx] + 8, 16,
+                                (unsigned char*)pt, ptLen, pkt[idx] + 24, &ctLen));
+        CHECK(ctLen == ptLen);
+        pktLen[idx] = 24 + ctLen;
+    }
+
+    // Counter 0 and 65536 (same 16-bit RTP seq 0) MUST have distinct 12-byte GCM nonces
+    CHECK(memcmp(nonces[0], nonces[1], 12) != 0);
+
+    bool hasCounter = false;
+    uint64_t maxCounter = 0;
+    unsigned char out[128];
+    int outLen = 0;
+
+    // 1. Decrypt counter 0
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[0], pktLen[0], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(hasCounter && maxCounter == 0ULL);
+    CHECK(outLen == ptLen && memcmp(out, pt, (size_t)ptLen) == 0);
+
+    // 2. Decrypt counter 65536 (> 16-bit wrap)
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[1], pktLen[1], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(maxCounter == 65536ULL);
+
+    // 3. Replay of 65536 MUST be rejected
+    CHECK(!audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[1], pktLen[1], &hasCounter, &maxCounter, out, &outLen));
+
+    // 4. In-window out-of-order counter 65535 succeeds once, then replay is rejected
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[2], pktLen[2], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(!audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[2], pktLen[2], &hasCounter, &maxCounter, out, &outLen));
+
+    // 5. Advance across 32-bit epoch boundary and reject stale counter 0 & 65536
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[3], pktLen[3], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[4], pktLen[4], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[5], pktLen[5], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(maxCounter == counters[5]);
+    CHECK(!audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[0], pktLen[0], &hasCounter, &maxCounter, out, &outLen));
+    CHECK(!audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[1], pktLen[1], &hasCounter, &maxCounter, out, &outLen));
+
+    // 6. Truncated packet rejected
+    CHECK(!audioDecryptGcmPacket(dec, key256, sizeof(key256), pkt[5], 24, &hasCounter, &maxCounter, out, &outLen));
+
+    PltDestroyCryptoContext(enc);
+    PltDestroyCryptoContext(dec);
+}
+
 static void testLiStopConnectionZerosSecrets(void) {
     for (int i = 0; i < 16; i++) {
         StreamConfig.remoteInputAesKey[i] = (char)(0x41 + i);
@@ -624,6 +710,7 @@ static void testLiStopConnectionZerosSecrets(void) {
         StreamConfig.remoteInputAesKey256[i] = (unsigned char)(0x81 + i);
     }
     StreamConfig.remoteInputAesKeyLength = 32;
+    StreamConfig.encryptionFlags = ENCFLG_NONE; // omit client flags; requireCnsa2 must enforce video+audio automatically
     StreamConfig.requireCnsa2 = true;
 
     LiStopConnection();
@@ -650,6 +737,7 @@ int main(void) {
     testCnsa2DowngradeRejected();
     testCnsa2FullEncryptionAccepted();
     testAes256GcmRoundTripTamperAndReplay();
+    testAudioGcmMonotonicNonceAndReplayProtection();
     testResolveHostNameNumericOnly();
     testLiStopConnectionZerosSecrets();
 

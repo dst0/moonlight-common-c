@@ -1293,11 +1293,13 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                 if (EncryptionFeaturesSupported & SS_ENC_CONTROL_V2) {
                     expectedEncryption |= SS_ENC_CONTROL_V2;
                 }
-                if (((EncryptionFeaturesSupported & SS_ENC_VIDEO) && (StreamConfig.encryptionFlags & ENCFLG_VIDEO)) ||
+                if (((EncryptionFeaturesSupported & SS_ENC_VIDEO) &&
+                     ((StreamConfig.encryptionFlags & ENCFLG_VIDEO) || StreamConfig.requireCnsa2)) ||
                     ((EncryptionFeaturesRequested & SS_ENC_VIDEO) && !(StreamConfig.encryptionFlags & ENCFLG_VIDEO))) {
                     expectedEncryption |= SS_ENC_VIDEO;
                 }
-                if (((EncryptionFeaturesSupported & SS_ENC_AUDIO) && (StreamConfig.encryptionFlags & ENCFLG_AUDIO)) ||
+                if (((EncryptionFeaturesSupported & SS_ENC_AUDIO) &&
+                     ((StreamConfig.encryptionFlags & ENCFLG_AUDIO) || StreamConfig.requireCnsa2)) ||
                     ((EncryptionFeaturesRequested & SS_ENC_AUDIO) && !(StreamConfig.encryptionFlags & ENCFLG_AUDIO))) {
                     expectedEncryption |= SS_ENC_AUDIO;
                 }
