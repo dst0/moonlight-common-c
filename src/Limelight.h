@@ -101,6 +101,12 @@ typedef struct _STREAM_CONFIGURATION {
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
 
+    // CNSA 2.0 / AES-256-GCM 256-bit session key material (when remoteInputAesKeyLength == 32).
+    // If requireCnsa2 is true, 128-bit and unauthenticated CBC modes are rejected fail-closed.
+    unsigned char remoteInputAesKey256[32];
+    int remoteInputAesKeyLength;
+    bool requireCnsa2;
+
     // secure-desktop-stream: request the encrypted microphone stream. It is only set up
     // when the host advertises LI_FF_SDS_MIC in its feature flags; if the host lacks support
     // or the RTSP SETUP for it fails, the connection continues without a microphone.

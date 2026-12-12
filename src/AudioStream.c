@@ -11,6 +11,8 @@ static PLT_THREAD decoderThread;
 
 static PPLT_CRYPTO_CONTEXT audioDecryptionCtx;
 static uint32_t avRiKeyId;
+static uint64_t maxAudioGcmCounter;
+static bool hasAudioGcmCounter;
 
 static unsigned short lastSeq;
 
@@ -72,7 +74,9 @@ int initializeAudioStream(void) {
     atomic_store_explicit(&receivedDataFromPeer, false, memory_order_relaxed);
     pingThreadStarted = false;
     firstReceiveTime = 0;
-    audioDecryptionCtx = PltCreateCryptoContext(0);
+    maxAudioGcmCounter = 0;
+    hasAudioGcmCounter = false;
+    audioDecryptionCtx = PltCreateCryptoContext(1);
 #ifdef LC_DEBUG
     opusHeaderByte = INVALID_OPUS_HEADER;
 #endif
@@ -168,6 +172,62 @@ static bool queuePacketToLbq(PQUEUED_AUDIO_PACKET* packet) {
     return err == LBQ_SUCCESS;
 }
 
+bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
+                           const unsigned char* key, int keyLen,
+                           const unsigned char* payload, int payloadLen,
+                           bool* hasCounter, uint64_t* maxCounter,
+                           unsigned char* outPlain, int* outLen) {
+    unsigned char iv[12] = { 0 };
+
+    if (ctx == NULL || key == NULL || payload == NULL ||
+            hasCounter == NULL || maxCounter == NULL ||
+            outPlain == NULL || outLen == NULL ||
+            payloadLen <= 8 + 16) {
+        return false;
+    }
+
+    uint64_t gcmCounter = ((uint64_t)payload[0] << 56) |
+                          ((uint64_t)payload[1] << 48) |
+                          ((uint64_t)payload[2] << 40) |
+                          ((uint64_t)payload[3] << 32) |
+                          ((uint64_t)payload[4] << 24) |
+                          ((uint64_t)payload[5] << 16) |
+                          ((uint64_t)payload[6] << 8) |
+                          (uint64_t)payload[7];
+    uint32_t gcmSeq32 = (uint32_t)(gcmCounter & 0xFFFFFFFFu);
+
+    // Reject stale counters outside the 64-bit sliding window before delegating
+    // 32-bit window bitmap verification to PltDecryptMessage().
+    if (*hasCounter &&
+        gcmCounter <= *maxCounter &&
+        (*maxCounter - gcmCounter) >= REPLAY_WINDOW_SIZE) {
+        Limelog("Rejecting stale/replayed GCM audio packet (counter: %llu)\n", (unsigned long long)gcmCounter);
+        return false;
+    }
+
+    memcpy(iv, payload, 8);
+    iv[10] = (unsigned char)'H';
+    iv[11] = (unsigned char)'A';
+
+    int cipherLength = payloadLen - 8 - 16;
+    *outLen = cipherLength;
+    if (!PltDecryptMessage(ctx, ALGORITHM_AES_GCM, 0, 0, gcmSeq32,
+                           (unsigned char*)key, keyLen,
+                           iv, sizeof(iv),
+                           (unsigned char*)(payload + 8), 16,
+                           (unsigned char*)(payload + 8 + 16), cipherLength,
+                           outPlain, outLen)) {
+        return false;
+    }
+
+    if (!*hasCounter || gcmCounter > *maxCounter) {
+        *maxCounter = gcmCounter;
+        *hasCounter = true;
+    }
+
+    return true;
+}
+
 static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
     // If the packet size is zero, this is a placeholder for a missing
     // packet. Trigger packet loss concealment logic in libopus by
@@ -186,27 +246,53 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
 
     int dataLength = packet->header.size - sizeof(*rtp);
     if (AudioEncryptionEnabled) {
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        if (activeKey == NULL) {
+            return;
+        }
+
         // We must have room for the AES padding which may be written to the buffer
         unsigned char decryptedOpusData[ROUND_TO_PKCS7_PADDED_LEN(MAX_PACKET_SIZE)];
-        unsigned char iv[16] = { 0 };
 
         LC_ASSERT(dataLength <= MAX_PACKET_SIZE);
 
-        // The IV is the avkeyid (equivalent to the rikeyid) +
-        // the RTP sequence number, in big endian.
-        uint32_t ivSeq = BE32(avRiKeyId + rtp->sequenceNumber);
+        if (EncryptionFeaturesEnabled & SS_ENC_AUDIO_GCM) {
+            if (!audioDecryptGcmPacket(audioDecryptionCtx,
+                                       activeKey, keyLen,
+                                       (const unsigned char*)(rtp + 1), dataLength,
+                                       &hasAudioGcmCounter, &maxAudioGcmCounter,
+                                       decryptedOpusData, &dataLength)) {
+                Limelog("Failed to GCM-decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
+                LC_ASSERT_VT(false);
+                return;
+            }
+        }
+        else {
+            unsigned char iv[16] = { 0 };
 
-        memcpy(iv, &ivSeq, sizeof(ivSeq));
+            // Reject legacy CBC audio when CNSA 2.0 is required
+            if (StreamConfig.requireCnsa2) {
+                Limelog("Refusing legacy CBC audio packet when CNSA 2.0 is required\n");
+                return;
+            }
 
-        if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
-                               (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                               iv, sizeof(iv),
-                               NULL, 0,
-                               (unsigned char*)(rtp + 1), dataLength,
-                               decryptedOpusData, &dataLength)) {
-            Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
-            LC_ASSERT_VT(false);
-            return;
+            // The IV is the avkeyid (equivalent to the rikeyid) +
+            // the RTP sequence number, in big endian.
+            uint32_t ivSeq = BE32(avRiKeyId + rtp->sequenceNumber);
+
+            memcpy(iv, &ivSeq, sizeof(ivSeq));
+
+            if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
+                                   (unsigned char*)activeKey, keyLen,
+                                   iv, sizeof(iv),
+                                   NULL, 0,
+                                   (unsigned char*)(rtp + 1), dataLength,
+                                   decryptedOpusData, &dataLength)) {
+                Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
+                LC_ASSERT_VT(false);
+                return;
+            }
         }
 
         if (dataLength == 0) {

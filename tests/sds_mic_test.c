@@ -179,20 +179,60 @@ static void testInvalidArguments(void) {
     // Largest allowed frame produces exactly the 1400-byte maximum datagram
     CHECK(sdsMicEncryptPacket(ctx, kKey, 7, 960 * 7, big, SDS_MIC_MAX_OPUS_LENGTH, out, sizeof(out)) == SDS_MIC_MAX_DATAGRAM);
 
-    // PltEncryptMessageAead rejects invalid keyLength and ivLength
+    // PltEncryptMessageAead rejects invalid keyLength (only 16 and 32 are valid) and invalid ivLength
     {
         unsigned char iv[12] = { 0 };
         unsigned char tag[16] = { 0 };
-        unsigned char badKey[32] = { 0 };
+        unsigned char badKey[33] = { 0 };
         int outLen = 0;
         CHECK(!PltEncryptMessageAead(ctx, badKey, 0, iv, sizeof(iv), NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
         CHECK(!PltEncryptMessageAead(ctx, badKey, 15, iv, sizeof(iv), NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
-        CHECK(!PltEncryptMessageAead(ctx, badKey, 32, iv, sizeof(iv), NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
+        CHECK(!PltEncryptMessageAead(ctx, badKey, 24, iv, sizeof(iv), NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
+        CHECK(!PltEncryptMessageAead(ctx, badKey, 33, iv, sizeof(iv), NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
         CHECK(!PltEncryptMessageAead(ctx, (unsigned char*)kKey, 16, iv, 0, NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
         CHECK(!PltEncryptMessageAead(ctx, (unsigned char*)kKey, 16, iv, -1, NULL, 0, tag, sizeof(tag), kVector1Opus, sizeof(kVector1Opus), out, &outLen));
+        CHECK(sdsMicEncryptPacketEx(ctx, badKey, 24, 1, 960, kVector1Opus, sizeof(kVector1Opus), out, sizeof(out)) == -1);
     }
 
     PltDestroyCryptoContext(ctx);
+}
+
+static void testAes256GcmMicRoundTrip(void) {
+    static const unsigned char kKey256[SDS_MIC_KEY_SIZE_AES256] = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+        0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
+    };
+    static const unsigned char kPlaintext[] = { 0xf8, 0x10, 0x20, 0x30, 0x40, 0x50 };
+    unsigned char pkt[SDS_MIC_MAX_DATAGRAM];
+    unsigned char iv[SDS_MIC_IV_SIZE];
+    unsigned char decrypted[sizeof(kPlaintext)];
+    int written = 0;
+
+    PPLT_CRYPTO_CONTEXT encCtx = PltCreateCryptoContext(0);
+    CHECK(encCtx != NULL);
+    written = sdsMicEncryptPacketEx(encCtx, kKey256, SDS_MIC_KEY_SIZE_AES256,
+                                    42, 40320, kPlaintext, sizeof(kPlaintext),
+                                    pkt, sizeof(pkt));
+    CHECK(written == SDS_MIC_HEADER_SIZE + SDS_MIC_TAG_SIZE + (int)sizeof(kPlaintext));
+    PltDestroyCryptoContext(encCtx);
+
+    sdsMicBuildIv(42, iv);
+    EVP_CIPHER_CTX* dec = EVP_CIPHER_CTX_new();
+    CHECK(dec != NULL);
+    int outl = 0, finl = 0;
+    CHECK(EVP_DecryptInit_ex(dec, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1);
+    CHECK(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_GCM_SET_IVLEN, sizeof(iv), NULL) == 1);
+    CHECK(EVP_DecryptInit_ex(dec, NULL, NULL, kKey256, iv) == 1);
+    CHECK(EVP_DecryptUpdate(dec, NULL, &outl, pkt, SDS_MIC_HEADER_SIZE) == 1);
+    CHECK(EVP_DecryptUpdate(dec, decrypted, &outl,
+                            pkt + SDS_MIC_HEADER_SIZE + SDS_MIC_TAG_SIZE,
+                            (int)sizeof(kPlaintext)) == 1);
+    CHECK(EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_GCM_SET_TAG, SDS_MIC_TAG_SIZE, pkt + SDS_MIC_HEADER_SIZE) == 1);
+    CHECK(EVP_DecryptFinal_ex(dec, decrypted + outl, &finl) == 1);
+    CHECK(memcmp(decrypted, kPlaintext, sizeof(kPlaintext)) == 0);
+    EVP_CIPHER_CTX_free(dec);
 }
 
 static void testTimestamps(void) {
@@ -214,6 +254,7 @@ int main(void) {
     testVectors();
     testReferenceDecryptAndTamper();
     testInvalidArguments();
+    testAes256GcmMicRoundTrip();
     testTimestamps();
 
     if (failures != 0) {

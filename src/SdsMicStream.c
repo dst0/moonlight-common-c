@@ -184,9 +184,13 @@ int LiSendMicrophoneOpusData(const unsigned char* opusData, int opusLength) {
         bool firstFrame = micNextSequence == 0;
         uint32_t timestamp = sdsMicNextTimestamp(micLastTimestamp, firstFrame, now - micLastSendMs);
 
-        ret = sdsMicEncryptPacket(micCryptoCtx, (const unsigned char*)StreamConfig.remoteInputAesKey,
-                                  micNextSequence, timestamp, opusData, opusLength,
-                                  datagram, sizeof(datagram));
+        int keyLen = 0;
+        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        ret = (activeKey != NULL)
+            ? sdsMicEncryptPacketEx(micCryptoCtx, activeKey, keyLen,
+                                    micNextSequence, timestamp, opusData, opusLength,
+                                    datagram, sizeof(datagram))
+            : -1;
         if (ret > 0) {
             if (micNextSequence == UINT32_MAX) {
                 micSequenceExhausted = true;

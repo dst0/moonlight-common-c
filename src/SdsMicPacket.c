@@ -30,14 +30,16 @@ void sdsMicBuildHeader(uint32_t sequence, uint32_t timestamp, unsigned char head
     header[11] = (unsigned char)(timestamp >> 0);
 }
 
-int sdsMicEncryptPacket(PPLT_CRYPTO_CONTEXT ctx, const unsigned char key[SDS_MIC_KEY_SIZE],
-                        uint32_t sequence, uint32_t timestamp,
-                        const unsigned char* opusData, int opusLength,
-                        unsigned char* out, int outCapacity) {
+int sdsMicEncryptPacketEx(PPLT_CRYPTO_CONTEXT ctx, const unsigned char* key, int keyLength,
+                          uint32_t sequence, uint32_t timestamp,
+                          const unsigned char* opusData, int opusLength,
+                          unsigned char* out, int outCapacity) {
     unsigned char iv[SDS_MIC_IV_SIZE];
     int cipherLength = 0;
 
-    if (ctx == NULL || key == NULL || opusData == NULL || out == NULL ||
+    if (ctx == NULL || key == NULL ||
+            (keyLength != SDS_MIC_KEY_SIZE && keyLength != SDS_MIC_KEY_SIZE_AES256) ||
+            opusData == NULL || out == NULL ||
             opusLength <= 0 || opusLength > SDS_MIC_MAX_OPUS_LENGTH ||
             outCapacity < SDS_MIC_HEADER_SIZE + SDS_MIC_TAG_SIZE + opusLength) {
         return -1;
@@ -46,7 +48,7 @@ int sdsMicEncryptPacket(PPLT_CRYPTO_CONTEXT ctx, const unsigned char key[SDS_MIC
     sdsMicBuildHeader(sequence, timestamp, out);
     sdsMicBuildIv(sequence, iv);
 
-    if (!PltEncryptMessageAead(ctx, (unsigned char*)key, SDS_MIC_KEY_SIZE,
+    if (!PltEncryptMessageAead(ctx, (unsigned char*)key, keyLength,
                                iv, sizeof(iv),
                                out, SDS_MIC_HEADER_SIZE,
                                &out[SDS_MIC_HEADER_SIZE], SDS_MIC_TAG_SIZE,
@@ -60,6 +62,15 @@ int sdsMicEncryptPacket(PPLT_CRYPTO_CONTEXT ctx, const unsigned char key[SDS_MIC
     }
 
     return SDS_MIC_HEADER_SIZE + SDS_MIC_TAG_SIZE + cipherLength;
+}
+
+int sdsMicEncryptPacket(PPLT_CRYPTO_CONTEXT ctx, const unsigned char key[SDS_MIC_KEY_SIZE],
+                        uint32_t sequence, uint32_t timestamp,
+                        const unsigned char* opusData, int opusLength,
+                        unsigned char* out, int outCapacity) {
+    return sdsMicEncryptPacketEx(ctx, key, SDS_MIC_KEY_SIZE,
+                                 sequence, timestamp, opusData, opusLength,
+                                 out, outCapacity);
 }
 
 uint32_t sdsMicNextTimestamp(uint32_t previousTimestamp, bool firstFrame, uint64_t elapsedMs) {
