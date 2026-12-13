@@ -727,6 +727,45 @@ static void testLiStopConnectionZerosSecrets(void) {
     CHECK(pltGetActiveAesKey(NULL) != NULL);
 }
 
+static void testStringifyPortFlagsBounds(void) {
+    char buf[64];
+    char tiny[8];
+
+    // Fits: exact formatting with the separator between entries
+    memset(buf, 'x', sizeof(buf));
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_UDP_47998, ", ", buf, (int)sizeof(buf));
+    CHECK(strcmp(buf, "TCP 47984, UDP 47998") == 0);
+
+    // A NULL separator behaves like an empty one
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_UDP_47998, NULL, buf, (int)sizeof(buf));
+    CHECK(strcmp(buf, "TCP 47984UDP 47998") == 0);
+
+    // Truncation: stays NUL-terminated and never writes past the length given
+    memset(tiny, 'x', sizeof(tiny));
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_UDP_47998, ", ", tiny, 5);
+    CHECK(tiny[4] == 0);
+    CHECK(strlen(tiny) < 5);
+    CHECK(tiny[5] == 'x' && tiny[6] == 'x' && tiny[7] == 'x');
+
+    // Exactly one byte: only the terminator fits
+    memset(tiny, 'x', sizeof(tiny));
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984, ", ", tiny, 1);
+    CHECK(tiny[0] == 0);
+    CHECK(tiny[1] == 'x');
+
+    // Zero or negative length: the buffer must not be touched at all
+    memset(tiny, 'x', sizeof(tiny));
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984, ", ", tiny, 0);
+    CHECK(tiny[0] == 'x');
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984, ", ", tiny, -1);
+    CHECK(tiny[0] == 'x');
+
+    // No flags: empty string
+    memset(buf, 'x', sizeof(buf));
+    LiStringifyPortFlags(0, ", ", buf, (int)sizeof(buf));
+    CHECK(buf[0] == 0);
+}
+
 int main(void) {
     CHECK(initializePlatform() == 0);
 
@@ -740,6 +779,7 @@ int main(void) {
     testAudioGcmMonotonicNonceAndReplayProtection();
     testResolveHostNameNumericOnly();
     testLiStopConnectionZerosSecrets();
+    testStringifyPortFlagsBounds();
 
     cleanupPlatform();
 
