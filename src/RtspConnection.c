@@ -22,6 +22,8 @@ static bool encryptedRtspEnabled;
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
 static PPLT_CRYPTO_CONTEXT decryptionCtx;
 static uint32_t encryptionSequenceNumber;
+static bool hasDecryptionSequenceNumber;
+static uint32_t lastDecryptionSequenceNumber;
 
 static SOCKET sock = INVALID_SOCKET;
 static ENetHost* client;
@@ -123,6 +125,12 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
         return NULL;
     }
 
+    if (encryptionSequenceNumber == UINT32_MAX) {
+        free(serializedMessage);
+        free(encryptedMessage);
+        return NULL;
+    }
+
     // Populate the IV in little endian byte order
     encryptionSequenceNumber++;
     iv[3] = (uint8_t)(encryptionSequenceNumber >> 24);
@@ -134,7 +142,8 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
     iv[10] = (uint8_t)'C'; // Client originated
     iv[11] = (uint8_t)'R'; // RTSP stream
 
-    encryptedMessage->typeAndLength = BE32(ENCRYPTED_RTSP_BIT | plaintextLen);
+    uint32_t typeAndLenHost = ENCRYPTED_RTSP_BIT | (uint32_t)plaintextLen;
+    encryptedMessage->typeAndLength = BE32(typeAndLenHost);
     encryptedMessage->sequenceNumber = BE32(encryptionSequenceNumber);
 
     {
@@ -145,12 +154,26 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
             free(encryptedMessage);
             return NULL;
         }
-        success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                                    (uint8_t*)activeKey, keyLen,
-                                    iv, sizeof(iv),
-                                    encryptedMessage->tag, sizeof(encryptedMessage->tag),
-                                    (uint8_t*)serializedMessage, plaintextLen,
-                                    (uint8_t*)(encryptedMessage + 1), messageLen);
+        if (StreamConfig.enableGcmAad || StreamConfig.requireCnsa2) {
+            uint8_t aad[SDS_GCM_AAD_LEN];
+            PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0,
+                           (uint64_t)encryptionSequenceNumber, typeAndLenHost, aad);
+            success = PltEncryptMessageAead(encryptionCtx,
+                                            (uint8_t*)activeKey, keyLen,
+                                            iv, sizeof(iv),
+                                            aad, sizeof(aad),
+                                            encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                            (uint8_t*)serializedMessage, plaintextLen,
+                                            (uint8_t*)(encryptedMessage + 1), messageLen);
+        }
+        else {
+            success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
+                                        (uint8_t*)activeKey, keyLen,
+                                        iv, sizeof(iv),
+                                        encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                        (uint8_t*)serializedMessage, plaintextLen,
+                                        (uint8_t*)(encryptedMessage + 1), messageLen);
+        }
     }
     free(serializedMessage);
 
@@ -208,6 +231,11 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
 
         // Populate the IV in little endian byte order
         seq = BE32(encryptedMessage->sequenceNumber);
+        if (hasDecryptionSequenceNumber && seq <= lastDecryptionSequenceNumber) {
+            Limelog("Rejecting replayed/non-monotonic RTSP sequence number %u (last=%u)\n",
+                    seq, lastDecryptionSequenceNumber);
+            return false;
+        }
         iv[3] = (uint8_t)(seq >> 24);
         iv[2] = (uint8_t)(seq >> 16);
         iv[1] = (uint8_t)(seq >> 8);
@@ -230,12 +258,30 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
                 free(decryptedMessage);
                 return false;
             }
-            success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0, 0, seq,
-                                        (uint8_t*)activeKey, keyLen,
-                                        iv, sizeof(iv),
-                                        encryptedMessage->tag, sizeof(encryptedMessage->tag),
-                                        (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
-                                        (uint8_t*)decryptedMessage, &decryptedMessageLen);
+            if (StreamConfig.enableGcmAad || StreamConfig.requireCnsa2) {
+                uint8_t aad[SDS_GCM_AAD_LEN];
+                PltBuildGcmAad((uint8_t)'H', (uint8_t)'R', 0,
+                               (uint64_t)seq, typeAndLen, aad);
+                success = PltDecryptMessageAead(decryptionCtx, 0, 0, seq,
+                                                (uint8_t*)activeKey, keyLen,
+                                                iv, sizeof(iv),
+                                                aad, sizeof(aad),
+                                                encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                                (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
+                                                (uint8_t*)decryptedMessage, &decryptedMessageLen);
+            }
+            else {
+                success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0, 0, seq,
+                                            (uint8_t*)activeKey, keyLen,
+                                            iv, sizeof(iv),
+                                            encryptedMessage->tag, sizeof(encryptedMessage->tag),
+                                            (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
+                                            (uint8_t*)decryptedMessage, &decryptedMessageLen);
+            }
+            if (success) {
+                hasDecryptionSequenceNumber = true;
+                lastDecryptionSequenceNumber = seq;
+            }
         }
         if (!success) {
             Limelog("Failed to decrypt RTSP response\n");
@@ -1073,6 +1119,8 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         return -1;
     }
     encryptionSequenceNumber = 0;
+    hasDecryptionSequenceNumber = false;
+    lastDecryptionSequenceNumber = 0;
     encryptionCtx = PltCreateCryptoContext(0);
     decryptionCtx = PltCreateCryptoContext(1);
 
@@ -1303,10 +1351,24 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                     ((EncryptionFeaturesRequested & SS_ENC_AUDIO) && !(StreamConfig.encryptionFlags & ENCFLG_AUDIO))) {
                     expectedEncryption |= SS_ENC_AUDIO;
                 }
+                if ((EncryptionFeaturesSupported & SS_ENC_AES_256_GCM) && StreamConfig.remoteInputAesKeyLength == 32) {
+                    expectedEncryption |= SS_ENC_AES_256_GCM;
+                }
+                if ((EncryptionFeaturesSupported & SS_ENC_AUDIO_GCM) && (expectedEncryption & SS_ENC_AUDIO)) {
+                    expectedEncryption |= SS_ENC_AUDIO_GCM;
+                }
+                if ((EncryptionFeaturesSupported & SS_ENC_GCM_AAD) &&
+                        (StreamConfig.requireCnsa2 || StreamConfig.enableGcmAad ||
+                         (EncryptionFeaturesRequested & SS_ENC_GCM_AAD))) {
+                    expectedEncryption |= SS_ENC_GCM_AAD;
+                }
+            }
+            uint32_t requiredEncryption = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO;
+            if (StreamConfig.requireCnsa2) {
+                requiredEncryption |= SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
             }
             if (!APP_VERSION_AT_LEAST(7, 1, 431) ||
-                (expectedEncryption & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) !=
-                    (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) {
+                (expectedEncryption & requiredEncryption) != requiredEncryption) {
                 Limelog("Refusing RTSP handshake without full stream encryption (supported=0x%x, requested=0x%x)\n",
                         EncryptionFeaturesSupported, EncryptionFeaturesRequested);
                 ret = -1;

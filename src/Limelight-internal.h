@@ -51,6 +51,7 @@ extern uint32_t SunshineFeatureFlags;
 #define SS_ENC_AUDIO 0x04
 #define SS_ENC_AES_256_GCM 0x08
 #define SS_ENC_AUDIO_GCM 0x10
+#define SS_ENC_GCM_AAD 0x20
 
 extern uint32_t EncryptionFeaturesSupported;
 extern uint32_t EncryptionFeaturesRequested;
@@ -177,6 +178,27 @@ bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
                            const unsigned char* payload, int payloadLen,
                            bool* hasCounter, uint64_t* maxCounter,
                            unsigned char* outPlain, int* outLen);
+bool audioDecryptGcmPacketEx(PPLT_CRYPTO_CONTEXT ctx,
+                             const unsigned char* key, int keyLen,
+                             bool useGcmAad,
+                             const unsigned char* payload, int payloadLen,
+                             bool* hasCounter, uint64_t* maxCounter,
+                             unsigned char* outPlain, int* outLen);
+
+bool ctlSealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                   const unsigned char* key, int keyLen,
+                                   bool useV2Iv, bool useGcmAad,
+                                   uint32_t seq, uint16_t packetType,
+                                   const unsigned char* payload, unsigned int payloadLen,
+                                   unsigned char* outPacket, int* outPacketLen);
+bool ctlUnsealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                     const unsigned char* key, int keyLen,
+                                     bool useV2Iv, bool useGcmAad,
+                                     bool* hasMaxSeq, uint32_t* maxSeq,
+                                     const unsigned char* inPacket, int inPacketLen,
+                                     uint16_t* outPacketType,
+                                     unsigned char* outPayload, int* outPayloadLen,
+                                     uint32_t* outSeq);
 
 int initializeInputStream(void);
 void destroyInputStream(void);

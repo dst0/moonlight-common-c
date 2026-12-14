@@ -378,14 +378,46 @@ static void recordSuccessfulAuthenticatedDecryption(PPLT_CRYPTO_CONTEXT ctx, int
 //
 // Changing the key between encrypt/decrypt calls on a single context is not supported.
 // Using the same crypto context for both encryption and decryption is not supported.
-bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
-                       unsigned char replayWindowIndex,
-                       unsigned int sequenceNumber,
-                       unsigned char* key, int keyLength,
-                       unsigned char* iv, int ivLength,
-                       unsigned char* tag, int tagLength,
-                       unsigned char* inputData, int inputDataLength,
-                       unsigned char* outputData, int* outputDataLength) {
+void PltBuildGcmAad(uint8_t direction, uint8_t channel, uint8_t hdrType,
+                    uint64_t seq, uint32_t wireLen,
+                    uint8_t outAad[SDS_GCM_AAD_LEN]) {
+    if (outAad == NULL) {
+        return;
+    }
+    outAad[0] = (uint8_t)'S';
+    outAad[1] = (uint8_t)'D';
+    outAad[2] = (uint8_t)'S';
+    outAad[3] = (uint8_t)'A';
+    outAad[4] = (uint8_t)'A';
+    outAad[5] = (uint8_t)'D';
+    outAad[6] = SDS_GCM_AAD_VERSION;
+    outAad[7] = direction;
+    outAad[8] = channel;
+    outAad[9] = hdrType;
+    for (int i = 0; i < 8; i++) {
+        outAad[10 + i] = (uint8_t)(seq >> (56 - (i * 8)));
+    }
+    outAad[18] = (uint8_t)(wireLen >> 24);
+    outAad[19] = (uint8_t)(wireLen >> 16);
+    outAad[20] = (uint8_t)(wireLen >> 8);
+    outAad[21] = (uint8_t)(wireLen >> 0);
+}
+
+static bool pltDecryptMessageInternal(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
+                                      unsigned char replayWindowIndex,
+                                      unsigned int sequenceNumber,
+                                      unsigned char* key, int keyLength,
+                                      unsigned char* iv, int ivLength,
+                                      const unsigned char* aad, int aadLength,
+                                      unsigned char* tag, int tagLength,
+                                      const unsigned char* inputData, int inputDataLength,
+                                      unsigned char* outputData, int* outputDataLength) {
+    if (ctx == NULL || key == NULL || iv == NULL || ivLength <= 0 ||
+            aadLength < 0 || (aadLength > 0 && aad == NULL) ||
+            inputDataLength < 0 || (inputDataLength > 0 && inputData == NULL) ||
+            outputData == NULL || outputDataLength == NULL) {
+        return false;
+    }
     if (isReplayedMessage(ctx, algorithm, flags, replayWindowIndex, sequenceNumber)) {
         return false;
     }
@@ -423,7 +455,7 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
             return false;
         }
 
-        if (psa_aead_set_lengths(&aeadOp, 0, inputDataLength) != PSA_SUCCESS) {
+        if (psa_aead_set_lengths(&aeadOp, (size_t)aadLength, (size_t)inputDataLength) != PSA_SUCCESS) {
             psa_aead_abort(&aeadOp);
             return false;
         }
@@ -433,8 +465,13 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
             return false;
         }
 
+        if (aadLength > 0 && psa_aead_update_ad(&aeadOp, aad, (size_t)aadLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
         size_t outLen = 0;
-        if (psa_aead_update(&aeadOp, inputData, inputDataLength, outputData, inputDataLength, &outLen) != PSA_SUCCESS) {
+        if (inputDataLength > 0 && psa_aead_update(&aeadOp, inputData, inputDataLength, outputData, inputDataLength, &outLen) != PSA_SUCCESS) {
             psa_aead_abort(&aeadOp);
             return false;
         }
@@ -584,7 +621,15 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         return false;
     }
 
-    if (EVP_DecryptUpdate(ctx->ctx, outputData, outputDataLength, inputData, inputDataLength) != 1) {
+    if (aadLength > 0) {
+        int aadOutLen = 0;
+        if (EVP_DecryptUpdate(ctx->ctx, NULL, &aadOutLen, aad, aadLength) != 1) {
+            return false;
+        }
+    }
+
+    *outputDataLength = 0;
+    if (inputDataLength > 0 && EVP_DecryptUpdate(ctx->ctx, outputData, outputDataLength, inputData, inputDataLength) != 1) {
         return false;
     }
 
@@ -617,6 +662,33 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
 
     return true;
 #endif
+}
+
+bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
+                       unsigned char replayWindowIndex,
+                       unsigned int sequenceNumber,
+                       unsigned char* key, int keyLength,
+                       unsigned char* iv, int ivLength,
+                       unsigned char* tag, int tagLength,
+                       unsigned char* inputData, int inputDataLength,
+                       unsigned char* outputData, int* outputDataLength) {
+    return pltDecryptMessageInternal(ctx, algorithm, flags, replayWindowIndex, sequenceNumber,
+                                     key, keyLength, iv, ivLength, NULL, 0, tag, tagLength,
+                                     inputData, inputDataLength, outputData, outputDataLength);
+}
+
+bool PltDecryptMessageAead(PPLT_CRYPTO_CONTEXT ctx, int flags,
+                           unsigned char replayWindowIndex,
+                           unsigned int sequenceNumber,
+                           unsigned char* key, int keyLength,
+                           unsigned char* iv, int ivLength,
+                           const unsigned char* aad, int aadLength,
+                           unsigned char* tag, int tagLength,
+                           const unsigned char* inputData, int inputDataLength,
+                           unsigned char* outputData, int* outputDataLength) {
+    return pltDecryptMessageInternal(ctx, ALGORITHM_AES_GCM, flags, replayWindowIndex, sequenceNumber,
+                                     key, keyLength, iv, ivLength, aad, aadLength, tag, tagLength,
+                                     inputData, inputDataLength, outputData, outputDataLength);
 }
 
 bool PltEncryptMessageAead(PPLT_CRYPTO_CONTEXT ctx,

@@ -159,6 +159,7 @@ void LiStopConnection(void) {
     secureZeroMemory(StreamConfig.remoteInputAesKey256, sizeof(StreamConfig.remoteInputAesKey256));
     StreamConfig.remoteInputAesKeyLength = 0;
     StreamConfig.requireCnsa2 = false;
+    StreamConfig.enableGcmAad = false;
     secureZeroMemory(StreamConfig.remoteInputAesIv, sizeof(StreamConfig.remoteInputAesIv));
 }
 

@@ -69,6 +69,16 @@ bool PltEncryptMessageAead(PPLT_CRYPTO_CONTEXT ctx,
                            const unsigned char* inputData, int inputDataLength,
                            unsigned char* outputData, int* outputDataLength);
 
+#define SDS_GCM_AAD_VERSION 2
+#define SDS_GCM_AAD_LEN 22
+
+// Build canonical 22-byte domain-separated GCM AAD:
+// "SDSAAD" (6B) || version (1B) || direction (1B) || channel (1B) || hdrType (1B) ||
+// seq (8B big-endian) || wireLen (4B big-endian).
+void PltBuildGcmAad(uint8_t direction, uint8_t channel, uint8_t hdrType,
+                    uint64_t seq, uint32_t wireLen,
+                    uint8_t outAad[SDS_GCM_AAD_LEN]);
+
 bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char replayWindowIndex,
                        unsigned int sequenceNumber,
@@ -77,5 +87,15 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char* tag, int tagLength,
                        unsigned char* inputData, int inputDataLength,
                        unsigned char* outputData, int* outputDataLength);
+
+bool PltDecryptMessageAead(PPLT_CRYPTO_CONTEXT ctx, int flags,
+                           unsigned char replayWindowIndex,
+                           unsigned int sequenceNumber,
+                           unsigned char* key, int keyLength,
+                           unsigned char* iv, int ivLength,
+                           const unsigned char* aad, int aadLength,
+                           unsigned char* tag, int tagLength,
+                           const unsigned char* inputData, int inputDataLength,
+                           unsigned char* outputData, int* outputDataLength);
 
 void PltGenerateRandomData(unsigned char* data, int length);
