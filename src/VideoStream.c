@@ -221,13 +221,34 @@ static void VideoReceiveThreadProc(void* context) {
             // Replay detection is handled by the check above and in the RtpFecQueue
             int keyLen = 0;
             const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-            if (activeKey == NULL ||
-                !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
-                                   (unsigned char*)activeKey, keyLen,
-                                   encHeader->iv, sizeof(encHeader->iv),
-                                   encHeader->tag, sizeof(encHeader->tag),
-                                   ((unsigned char*)(encHeader + 1)), err - sizeof(ENC_VIDEO_HEADER), // The ciphertext is after the header
-                                   (unsigned char*)buffer, &err)) {
+            bool decOk = false;
+            if (activeKey != NULL) {
+                if (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) {
+                    uint64_t ivCounter = 0;
+                    for (int b = 0; b < 8; b++) {
+                        ivCounter |= ((uint64_t)encHeader->iv[b]) << (b * 8);
+                    }
+                    uint8_t aad[SDS_GCM_AAD_LEN];
+                    PltBuildGcmAad((uint8_t)'H', (uint8_t)'V', 0,
+                                   ivCounter, LE32(encHeader->frameNumber), aad);
+                    decOk = PltDecryptMessageAead(decryptionCtx, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
+                                                  (unsigned char*)activeKey, keyLen,
+                                                  encHeader->iv, sizeof(encHeader->iv),
+                                                  aad, sizeof(aad),
+                                                  encHeader->tag, sizeof(encHeader->tag),
+                                                  ((unsigned char*)(encHeader + 1)), err - sizeof(ENC_VIDEO_HEADER),
+                                                  (unsigned char*)buffer, &err);
+                }
+                else {
+                    decOk = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, CIPHER_FLAG_NO_REPLAY_CHECK, 0, 0,
+                                              (unsigned char*)activeKey, keyLen,
+                                              encHeader->iv, sizeof(encHeader->iv),
+                                              encHeader->tag, sizeof(encHeader->tag),
+                                              ((unsigned char*)(encHeader + 1)), err - sizeof(ENC_VIDEO_HEADER),
+                                              (unsigned char*)buffer, &err);
+                }
+            }
+            if (!decOk) {
                 Limelog("Failed to decrypt video packet!\n");
                 continue;
             }

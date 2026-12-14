@@ -106,6 +106,7 @@ typedef struct _STREAM_CONFIGURATION {
     unsigned char remoteInputAesKey256[32];
     int remoteInputAesKeyLength;
     bool requireCnsa2;
+    bool enableGcmAad;
 
     // secure-desktop-stream: request the encrypted microphone stream. It is only set up
     // when the host advertises LI_FF_SDS_MIC in its feature flags; if the host lacks support

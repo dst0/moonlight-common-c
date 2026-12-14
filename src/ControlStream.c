@@ -124,6 +124,8 @@ static uint64_t intervalStartTimeMs;
 static int lastIntervalLossPercentage;
 static int lastConnectionStatusUpdate;
 static uint32_t currentEnetSequenceNumber;
+static bool hasIncomingControlSeq;
+static uint32_t maxIncomingControlSeq;
 static uint64_t firstFrameTimeMs;
 
 static atomic_uint lastEnetRtt;
@@ -373,6 +375,8 @@ int initializeControlStream(void) {
     lastConnectionStatusUpdate = CONN_STATUS_OKAY;
     firstFrameTimeMs = 0;
     currentEnetSequenceNumber = 0;
+    hasIncomingControlSeq = false;
+    maxIncomingControlSeq = 0;
     usePeriodicPing = APP_VERSION_AT_LEAST(7, 1, 415);
     encryptionCtx = PltCreateCryptoContext(0);
     decryptionCtx = PltCreateCryptoContext(CTRL_CHANNEL_COUNT);
@@ -582,9 +586,9 @@ static PNVCTL_TCP_PACKET_HEADER readNvctlPacketTcp(void) {
     return fullPacket;
 }
 
-static void populateOutgoingIv(unsigned int seq, unsigned char* iv, int* ivSize) {
-    // NB: Setting the IV must happen while encPacket->seq is still in native byte-order!
-    if (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) {
+static void populateControlIv(unsigned int seq, bool useV2Iv, char origin, unsigned char* iv, int* ivSize) {
+    memset(iv, 0, 16);
+    if (useV2Iv) {
         // Populate the IV in little endian byte order
         iv[3] = (unsigned char)(seq >> 24);
         iv[2] = (unsigned char)(seq >> 16);
@@ -592,7 +596,7 @@ static void populateOutgoingIv(unsigned int seq, unsigned char* iv, int* ivSize)
         iv[0] = (unsigned char)(seq >> 0);
 
         // Set high bytes to something unique to ensure no IV collisions
-        iv[10] = (unsigned char)'C'; // Client originated
+        iv[10] = (unsigned char)origin;
         iv[11] = (unsigned char)'C'; // Control stream
 
         // Use 12-byte IV which is ideal for AES-GCM
@@ -607,39 +611,110 @@ static void populateOutgoingIv(unsigned int seq, unsigned char* iv, int* ivSize)
     }
 }
 
-static void populateIncomingIv(unsigned int seq, unsigned char* iv, int* ivSize, int* cipherFlags) {
-    if (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) {
-        // Populate the IV in little endian byte order
-        iv[3] = (unsigned char)(seq >> 24);
-        iv[2] = (unsigned char)(seq >> 16);
-        iv[1] = (unsigned char)(seq >> 8);
-        iv[0] = (unsigned char)(seq >> 0);
 
-        // Set high bytes to something unique to ensure no IV collisions
-        iv[10] = (unsigned char)'H'; // Host originated
-        iv[11] = (unsigned char)'C'; // Control stream
+static bool sealControlWithCtx(PPLT_CRYPTO_CONTEXT ctx,
+                               const unsigned char* key, int keyLen,
+                               bool useV2Iv, bool useGcmAad,
+                               uint8_t direction, uint8_t hdrType,
+                               uint32_t seq, uint32_t wireLen,
+                               unsigned char* tagOut,
+                               const unsigned char* plaintext, int plaintextLen,
+                               unsigned char* cipherOut) {
+    unsigned char iv[16];
+    int ivSize = 0;
+    int encryptedSize = plaintextLen;
 
-        // Use 12-byte IV which is ideal for AES-GCM
-        *ivSize = 12;
-        *cipherFlags = 0;
+    if (ctx == NULL || key == NULL || (keyLen != 16 && keyLen != 32)) {
+        return false;
+    }
+    populateControlIv(seq, useV2Iv, (char)direction, iv, &ivSize);
+    LC_ASSERT(ivSize <= (int)sizeof(iv));
+    LC_ASSERT(ivSize == 12 || ivSize == 16);
+
+    if (useGcmAad) {
+        uint8_t aad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad(direction, (uint8_t)'C', hdrType, (uint64_t)seq, wireLen, aad);
+        return PltEncryptMessageAead(ctx,
+                                     (unsigned char*)key, keyLen,
+                                     iv, ivSize,
+                                     aad, sizeof(aad),
+                                     tagOut, AES_GCM_TAG_LENGTH,
+                                     plaintext, plaintextLen,
+                                     cipherOut, &encryptedSize);
+    }
+    return PltEncryptMessage(ctx, ALGORITHM_AES_GCM, 0,
+                             (unsigned char*)key, keyLen,
+                             iv, ivSize,
+                             tagOut, AES_GCM_TAG_LENGTH,
+                             (unsigned char*)plaintext, plaintextLen,
+                             cipherOut, &encryptedSize);
+}
+
+static bool unsealControlWithCtx(PPLT_CRYPTO_CONTEXT ctx,
+                                 const unsigned char* key, int keyLen,
+                                 bool useV2Iv, bool useGcmAad,
+                                 int cipherFlags, uint8_t direction, uint8_t hdrType,
+                                 bool* hasMaxSeq, uint32_t* maxSeq,
+                                 uint32_t seq, uint32_t wireLen,
+                                 unsigned char* tagIn,
+                                 const unsigned char* cipherIn, int cipherLen,
+                                 unsigned char* plainOut, int* plainLenOut) {
+    unsigned char iv[16];
+    int ivSize = 0;
+
+    if (ctx == NULL || key == NULL || (keyLen != 16 && keyLen != 32)) {
+        return false;
+    }
+    if (!(cipherFlags & CIPHER_FLAG_NO_REPLAY_CHECK) && hasMaxSeq != NULL && maxSeq != NULL && *hasMaxSeq) {
+        // Prevent 32-bit sequence wraparound replay past REPLAY_WINDOW_SIZE.
+        if (seq <= *maxSeq && (*maxSeq - seq) >= REPLAY_WINDOW_SIZE) {
+            return false;
+        }
+    }
+
+    populateControlIv(seq, useV2Iv, (char)direction, iv, &ivSize);
+    LC_ASSERT(ivSize <= (int)sizeof(iv));
+    LC_ASSERT(ivSize == 12 || ivSize == 16);
+
+    bool ok;
+    if (useGcmAad) {
+        uint8_t aad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad(direction, (uint8_t)'C', hdrType, (uint64_t)seq, wireLen, aad);
+        ok = PltDecryptMessageAead(ctx, cipherFlags, 0, seq,
+                                   (unsigned char*)key, keyLen,
+                                   iv, ivSize,
+                                   aad, sizeof(aad),
+                                   tagIn, AES_GCM_TAG_LENGTH,
+                                   cipherIn, cipherLen,
+                                   plainOut, plainLenOut);
     }
     else {
-        // This is a truncating cast, but it's what Nvidia does, so we have to mimic it.
-        iv[0] = (unsigned char)seq;
-        *cipherFlags = CIPHER_FLAG_NO_REPLAY_CHECK;
-
-        // Nvidia's old style encryption uses a 16-byte IV
-        *ivSize = 16;
+        ok = PltDecryptMessage(ctx, ALGORITHM_AES_GCM, cipherFlags, 0, seq,
+                               (unsigned char*)key, keyLen,
+                               iv, ivSize,
+                               tagIn, AES_GCM_TAG_LENGTH,
+                               (unsigned char*)cipherIn, cipherLen,
+                               plainOut, plainLenOut);
     }
+    if (ok && !(cipherFlags & CIPHER_FLAG_NO_REPLAY_CHECK) && hasMaxSeq != NULL && maxSeq != NULL) {
+        if (!*hasMaxSeq || seq > *maxSeq) {
+            *maxSeq = seq;
+            *hasMaxSeq = true;
+        }
+    }
+    return ok;
 }
 
 static bool encryptControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, PNVCTL_ENET_PACKET_HEADER_V2 packet) {
-    unsigned char iv[16] = { 0 };
-    int ivSize;
-    int encryptedSize = sizeof(*packet) + packet->payloadLength;
+    int keyLen = 0;
+    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    if (activeKey == NULL) {
+        return false;
+    }
 
-    // NB: Setting the IV must happen while encPacket->seq is still in native byte-order!
-    populateOutgoingIv(encPacket->seq, iv, &ivSize);
+    uint32_t seqNative = encPacket->seq;
+    uint32_t lenNative = encPacket->length;
+    int encryptedSize = sizeof(*packet) + packet->payloadLength;
 
     encPacket->encryptedHeaderType = LE16(encPacket->encryptedHeaderType);
     encPacket->length = LE16(encPacket->length);
@@ -648,30 +723,25 @@ static bool encryptControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, PNVC
     packet->type = LE16(packet->type);
     packet->payloadLength = LE16(packet->payloadLength);
 
-    LC_ASSERT(ivSize <= (int)sizeof(iv));
-    LC_ASSERT(ivSize == 12 || ivSize == 16);
-    {
-        int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-        if (activeKey == NULL) {
-            return false;
-        }
-        return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                                 (unsigned char*)activeKey, keyLen,
-                                 iv, ivSize,
-                                 (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
-                                 (unsigned char*)packet, encryptedSize,
-                                 ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
-    }
+    return sealControlWithCtx(encryptionCtx, activeKey, keyLen,
+                              (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
+                              (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                              (uint8_t)'C', 1, seqNative, lenNative,
+                              (unsigned char*)(encPacket + 1),
+                              (const unsigned char*)packet, encryptedSize,
+                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH);
 }
 
 static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket, PNVCTL_ENET_PACKET_HEADER_V1 packet, unsigned int payloadLength) {
-    unsigned char iv[16] = { 0 };
-    int ivSize;
-    int encryptedSize = sizeof(*packet) + payloadLength;
+    int keyLen = 0;
+    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    if (activeKey == NULL) {
+        return false;
+    }
 
-    // NB: Setting the IV must happen while encPacket->seq is still in native byte-order!
-    populateOutgoingIv(encPacket->seq, iv, &ivSize);
+    uint32_t seqNative = encPacket->seq;
+    uint32_t lenNative = encPacket->length;
+    int encryptedSize = (int)(sizeof(*packet) + payloadLength);
 
     encPacket->encryptedHeaderType = LE16(encPacket->encryptedHeaderType);
     encPacket->length = LE32(encPacket->length);
@@ -679,29 +749,18 @@ static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encP
 
     packet->type = LE16(packet->type);
 
-    LC_ASSERT(ivSize <= (int)sizeof(iv));
-    LC_ASSERT(ivSize == 12 || ivSize == 16);
-    {
-        int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-        if (activeKey == NULL) {
-            return false;
-        }
-        return PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
-                                 (unsigned char*)activeKey, keyLen,
-                                 iv, ivSize,
-                                 (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // Write tag into the space after the encrypted header
-                                 (unsigned char*)packet, encryptedSize,
-                                 ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, &encryptedSize); // Write ciphertext after the GCM tag
-    }
+    return sealControlWithCtx(encryptionCtx, activeKey, keyLen,
+                              (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
+                              (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                              (uint8_t)'C', 2, seqNative, lenNative,
+                              (unsigned char*)(encPacket + 1),
+                              (const unsigned char*)packet, encryptedSize,
+                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH);
 }
 
 // Caller must free() *packet on success!!!
 static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, int encPacketLength, PNVCTL_ENET_PACKET_HEADER_V1* packet, int* packetLength) {
-    unsigned char iv[16] = { 0 };
-    int ivSize;
-    int cipherFlags;
-
+    (void)channelId;
     *packet = NULL;
 
     // It must be an encrypted packet to begin with
@@ -710,8 +769,8 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
     // Make sure the host isn't lying to us about the packet length
     int expectedEncLength = encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
     LC_ASSERT(encPacketLength == expectedEncLength);
-    if (encPacketLength < expectedEncLength) {
-        Limelog("Length exceeds packet boundary (needed %d, got %d)\n", expectedEncLength, encPacketLength);
+    if (encPacketLength != expectedEncLength) {
+        Limelog("Length mismatch on encrypted control packet (expected %d, got %d)\n", expectedEncLength, encPacketLength);
         return false;
     }
 
@@ -721,30 +780,28 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
         return false;
     }
 
-    populateIncomingIv(encPacket->seq, iv, &ivSize, &cipherFlags);
-
     int plaintextLength = encPacket->length - sizeof(encPacket->seq) - AES_GCM_TAG_LENGTH;
     *packet = malloc(plaintextLength);
     if (*packet == NULL) {
         return false;
     }
 
-    LC_ASSERT(ivSize <= (int)sizeof(iv));
-    LC_ASSERT(ivSize == 12 || ivSize == 16);
-    {
-        int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-        if (activeKey == NULL ||
-            !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
-                               (unsigned char*)activeKey, keyLen,
-                               iv, ivSize,
-                               (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
-                               ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
-                               (unsigned char*)*packet, &plaintextLength)) {
-            free(*packet);
-            *packet = NULL;
-            return false;
-        }
+    int keyLen = 0;
+    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    int cipherFlags = useV2 ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
+    if (activeKey == NULL ||
+        !unsealControlWithCtx(decryptionCtx, activeKey, keyLen,
+                              useV2, (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                              cipherFlags, (uint8_t)'H', 1,
+                              &hasIncomingControlSeq, &maxIncomingControlSeq,
+                              encPacket->seq, encPacket->length,
+                              (unsigned char*)(encPacket + 1),
+                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength,
+                              (unsigned char*)*packet, &plaintextLength)) {
+        free(*packet);
+        *packet = NULL;
+        return false;
     }
 
     // Now we do an in-place V2 to V1 header conversion, so our existing parsing code doesn't have to change.
@@ -757,10 +814,7 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
 
 // Caller must free() *packet on success!!!
 static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket, int encPacketLength, PNVCTL_ENET_PACKET_HEADER_V1* packet, int* packetLength) {
-    unsigned char iv[16] = { 0 };
-    int ivSize;
-    int cipherFlags;
-
+    (void)channelId;
     *packet = NULL;
 
     // It must be an encrypted jumbo packet to begin with
@@ -769,8 +823,8 @@ static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_P
     // Make sure the host isn't lying to us about the packet length
     size_t expectedEncLength = (size_t)encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
     LC_ASSERT((size_t)encPacketLength == expectedEncLength);
-    if ((size_t)encPacketLength < expectedEncLength) {
-        Limelog("Length exceeds packet boundary (needed %zu, got %d)\n", expectedEncLength, encPacketLength);
+    if ((size_t)encPacketLength != expectedEncLength) {
+        Limelog("Length mismatch on jumbo control packet (expected %zu, got %d)\n", expectedEncLength, encPacketLength);
         return false;
     }
 
@@ -780,36 +834,147 @@ static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_P
         return false;
     }
 
-    populateIncomingIv(encPacket->seq, iv, &ivSize, &cipherFlags);
-
     int plaintextLength = (int)(encPacket->length - sizeof(encPacket->seq) - AES_GCM_TAG_LENGTH);
     *packet = malloc(plaintextLength);
     if (*packet == NULL) {
         return false;
     }
 
-    LC_ASSERT(ivSize <= (int)sizeof(iv));
-    LC_ASSERT(ivSize == 12 || ivSize == 16);
-    {
-        int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-        if (activeKey == NULL ||
-            !PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, cipherFlags, channelId, encPacket->seq,
-                               (unsigned char*)activeKey, keyLen,
-                               iv, ivSize,
-                               (unsigned char*)(encPacket + 1), AES_GCM_TAG_LENGTH, // The tag is located right after the header
-                               ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
-                               (unsigned char*)*packet, &plaintextLength)) {
-            free(*packet);
-            *packet = NULL;
-            return false;
-        }
+    int keyLen = 0;
+    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    int cipherFlags = useV2 ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
+    if (activeKey == NULL ||
+        !unsealControlWithCtx(decryptionCtx, activeKey, keyLen,
+                              useV2, (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                              cipherFlags, (uint8_t)'H', 2,
+                              &hasIncomingControlSeq, &maxIncomingControlSeq,
+                              encPacket->seq, encPacket->length,
+                              (unsigned char*)(encPacket + 1),
+                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength,
+                              (unsigned char*)*packet, &plaintextLength)) {
+        free(*packet);
+        *packet = NULL;
+        return false;
     }
 
     // Jumbo packets contain NVCTL_ENET_PACKET_HEADER_V1 and payload directly,
     // so no conversion is necessary.
     *packetLength = plaintextLength;
 
+    return true;
+}
+
+bool ctlSealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                   const unsigned char* key, int keyLen,
+                                   bool useV2Iv, bool useGcmAad,
+                                   uint32_t seq, uint16_t packetType,
+                                   const unsigned char* payload, unsigned int payloadLen,
+                                   unsigned char* outPacket, int* outPacketLen) {
+    if (outPacket == NULL || outPacketLen == NULL || (payloadLen > 0 && payload == NULL)) {
+        return false;
+    }
+    size_t ptLen = sizeof(NVCTL_ENET_PACKET_HEADER_V2) + (size_t)payloadLen;
+    size_t encLen = sizeof(uint32_t) + AES_GCM_TAG_LENGTH + ptLen;
+    if (encLen > 0xFFFFu) {
+        return false;
+    }
+    int totalLen = (int)(sizeof(NVCTL_ENCRYPTED_PACKET_HEADER) - sizeof(uint32_t) + encLen);
+    if (*outPacketLen < totalLen) {
+        return false;
+    }
+
+    unsigned char* ptBuf = malloc(ptLen);
+    if (ptBuf == NULL) {
+        return false;
+    }
+    PNVCTL_ENET_PACKET_HEADER_V2 v2 = (PNVCTL_ENET_PACKET_HEADER_V2)ptBuf;
+    v2->type = LE16(packetType);
+    v2->payloadLength = LE16((unsigned short)payloadLen);
+    if (payloadLen > 0) {
+        memcpy(v2 + 1, payload, payloadLen);
+    }
+
+    PNVCTL_ENCRYPTED_PACKET_HEADER enc = (PNVCTL_ENCRYPTED_PACKET_HEADER)outPacket;
+    enc->encryptedHeaderType = LE16(0x0001);
+    enc->length = LE16((unsigned short)encLen);
+    enc->seq = LE32(seq);
+
+    bool ok = sealControlWithCtx(ctx, key, keyLen, useV2Iv, useGcmAad,
+                                 (uint8_t)'C', 1, seq, (uint32_t)encLen,
+                                 (unsigned char*)(enc + 1),
+                                 ptBuf, (int)ptLen,
+                                 ((unsigned char*)(enc + 1)) + AES_GCM_TAG_LENGTH);
+    free(ptBuf);
+    if (!ok) {
+        return false;
+    }
+    *outPacketLen = totalLen;
+    return true;
+}
+
+bool ctlUnsealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                     const unsigned char* key, int keyLen,
+                                     bool useV2Iv, bool useGcmAad,
+                                     bool* hasMaxSeq, uint32_t* maxSeq,
+                                     const unsigned char* inPacket, int inPacketLen,
+                                     uint16_t* outPacketType,
+                                     unsigned char* outPayload, int* outPayloadLen,
+                                     uint32_t* outSeq) {
+    if (inPacket == NULL || inPacketLen < (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER) ||
+            outPacketType == NULL || outPayload == NULL || outPayloadLen == NULL) {
+        return false;
+    }
+    NVCTL_ENCRYPTED_PACKET_HEADER hdr;
+    memcpy(&hdr, inPacket, sizeof(hdr));
+    uint16_t hdrType = LE16(hdr.encryptedHeaderType);
+    uint16_t wireLen = LE16(hdr.length);
+    uint32_t seq = LE32(hdr.seq);
+    if (hdrType != 0x0001) {
+        return false;
+    }
+    int expectedEncLength = (int)wireLen + (int)sizeof(hdr.encryptedHeaderType) + (int)sizeof(hdr.length);
+    if (inPacketLen != expectedEncLength) {
+        return false;
+    }
+    if (wireLen < sizeof(hdr.seq) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V2)) {
+        return false;
+    }
+    int ptLen = (int)wireLen - (int)sizeof(hdr.seq) - AES_GCM_TAG_LENGTH;
+    unsigned char* ptBuf = malloc((size_t)ptLen);
+    if (ptBuf == NULL) {
+        return false;
+    }
+
+    int decLen = ptLen;
+    unsigned char* tagPtr = (unsigned char*)(inPacket + sizeof(hdr));
+    const unsigned char* ctPtr = inPacket + sizeof(hdr) + AES_GCM_TAG_LENGTH;
+    int cipherFlags = useV2Iv ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
+    bool ok = unsealControlWithCtx(ctx, key, keyLen, useV2Iv, useGcmAad,
+                                   cipherFlags, (uint8_t)'C', 1,
+                                   hasMaxSeq, maxSeq,
+                                   seq, wireLen, tagPtr, ctPtr, ptLen, ptBuf, &decLen);
+    if (!ok || decLen < (int)sizeof(NVCTL_ENET_PACKET_HEADER_V2)) {
+        free(ptBuf);
+        return false;
+    }
+    NVCTL_ENET_PACKET_HEADER_V2 v2;
+    memcpy(&v2, ptBuf, sizeof(v2));
+    uint16_t ptype = LE16(v2.type);
+    uint16_t plen = LE16(v2.payloadLength);
+    if (decLen != (int)sizeof(v2) + (int)plen || *outPayloadLen < (int)plen) {
+        free(ptBuf);
+        return false;
+    }
+    if (plen > 0) {
+        memcpy(outPayload, ptBuf + sizeof(v2), plen);
+    }
+    free(ptBuf);
+    *outPacketType = ptype;
+    *outPayloadLen = (int)plen;
+    if (outSeq != NULL) {
+        *outSeq = seq;
+    }
     return true;
 }
 
@@ -866,6 +1031,11 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
             // We (ab)use the enetMutex to protect currentEnetSequenceNumber and the cipherContext
             // used inside encryptControlMessage().
             PltLockMutex(&enetMutex);
+            if (currentEnetSequenceNumber == UINT32_MAX) {
+                enet_packet_destroy(enetPacket);
+                PltUnlockMutex(&enetMutex);
+                return false;
+            }
 
             encPacket = (PNVCTL_ENCRYPTED_PACKET_HEADER)enetPacket->data;
             encPacket->encryptedHeaderType = 0x0001;
@@ -900,6 +1070,11 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
             // We (ab)use the enetMutex to protect currentEnetSequenceNumber and the cipherContext
             // used inside encryptJumboControlMessage().
             PltLockMutex(&enetMutex);
+            if (currentEnetSequenceNumber == UINT32_MAX) {
+                enet_packet_destroy(enetPacket);
+                PltUnlockMutex(&enetMutex);
+                return false;
+            }
 
             encPacket = (PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO)enetPacket->data;
             encPacket->encryptedHeaderType = 0x0002;

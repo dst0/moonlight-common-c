@@ -172,11 +172,12 @@ static bool queuePacketToLbq(PQUEUED_AUDIO_PACKET* packet) {
     return err == LBQ_SUCCESS;
 }
 
-bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
-                           const unsigned char* key, int keyLen,
-                           const unsigned char* payload, int payloadLen,
-                           bool* hasCounter, uint64_t* maxCounter,
-                           unsigned char* outPlain, int* outLen) {
+bool audioDecryptGcmPacketEx(PPLT_CRYPTO_CONTEXT ctx,
+                             const unsigned char* key, int keyLen,
+                             bool useGcmAad,
+                             const unsigned char* payload, int payloadLen,
+                             bool* hasCounter, uint64_t* maxCounter,
+                             unsigned char* outPlain, int* outLen) {
     unsigned char iv[12] = { 0 };
 
     if (ctx == NULL || key == NULL || payload == NULL ||
@@ -197,7 +198,7 @@ bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
     uint32_t gcmSeq32 = (uint32_t)(gcmCounter & 0xFFFFFFFFu);
 
     // Reject stale counters outside the 64-bit sliding window before delegating
-    // 32-bit window bitmap verification to PltDecryptMessage().
+    // 32-bit window bitmap verification to PltDecryptMessage*().
     if (*hasCounter &&
         gcmCounter <= *maxCounter &&
         (*maxCounter - gcmCounter) >= REPLAY_WINDOW_SIZE) {
@@ -211,12 +212,28 @@ bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
 
     int cipherLength = payloadLen - 8 - 16;
     *outLen = cipherLength;
-    if (!PltDecryptMessage(ctx, ALGORITHM_AES_GCM, 0, 0, gcmSeq32,
-                           (unsigned char*)key, keyLen,
-                           iv, sizeof(iv),
-                           (unsigned char*)(payload + 8), 16,
-                           (unsigned char*)(payload + 8 + 16), cipherLength,
-                           outPlain, outLen)) {
+    bool ok;
+    if (useGcmAad) {
+        uint8_t aad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad((uint8_t)'H', (uint8_t)'A', 0,
+                       gcmCounter, (uint32_t)cipherLength, aad);
+        ok = PltDecryptMessageAead(ctx, 0, 0, gcmSeq32,
+                                   (unsigned char*)key, keyLen,
+                                   iv, sizeof(iv),
+                                   aad, sizeof(aad),
+                                   (unsigned char*)(payload + 8), 16,
+                                   (unsigned char*)(payload + 8 + 16), cipherLength,
+                                   outPlain, outLen);
+    }
+    else {
+        ok = PltDecryptMessage(ctx, ALGORITHM_AES_GCM, 0, 0, gcmSeq32,
+                               (unsigned char*)key, keyLen,
+                               iv, sizeof(iv),
+                               (unsigned char*)(payload + 8), 16,
+                               (unsigned char*)(payload + 8 + 16), cipherLength,
+                               outPlain, outLen);
+    }
+    if (!ok) {
         return false;
     }
 
@@ -226,6 +243,15 @@ bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
     }
 
     return true;
+}
+
+bool audioDecryptGcmPacket(PPLT_CRYPTO_CONTEXT ctx,
+                           const unsigned char* key, int keyLen,
+                           const unsigned char* payload, int payloadLen,
+                           bool* hasCounter, uint64_t* maxCounter,
+                           unsigned char* outPlain, int* outLen) {
+    return audioDecryptGcmPacketEx(ctx, key, keyLen, false, payload, payloadLen,
+                                   hasCounter, maxCounter, outPlain, outLen);
 }
 
 static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
@@ -258,11 +284,12 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
         LC_ASSERT(dataLength <= MAX_PACKET_SIZE);
 
         if (EncryptionFeaturesEnabled & SS_ENC_AUDIO_GCM) {
-            if (!audioDecryptGcmPacket(audioDecryptionCtx,
-                                       activeKey, keyLen,
-                                       (const unsigned char*)(rtp + 1), dataLength,
-                                       &hasAudioGcmCounter, &maxAudioGcmCounter,
-                                       decryptedOpusData, &dataLength)) {
+            if (!audioDecryptGcmPacketEx(audioDecryptionCtx,
+                                         activeKey, keyLen,
+                                         (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                                         (const unsigned char*)(rtp + 1), dataLength,
+                                         &hasAudioGcmCounter, &maxAudioGcmCounter,
+                                         decryptedOpusData, &dataLength)) {
                 Limelog("Failed to GCM-decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
                 LC_ASSERT_VT(false);
                 return;

@@ -313,9 +313,16 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_AUDIO_GCM;
         }
 
+        if ((EncryptionFeaturesSupported & SS_ENC_GCM_AAD) &&
+                (StreamConfig.requireCnsa2 || StreamConfig.enableGcmAad ||
+                 (EncryptionFeaturesRequested & SS_ENC_GCM_AAD))) {
+            EncryptionFeaturesEnabled |= SS_ENC_GCM_AAD;
+        }
+
         if (StreamConfig.requireCnsa2) {
             const uint32_t cnsa2Required =
-                SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+                SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
+                SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
             if (StreamConfig.remoteInputAesKeyLength != 32 ||
                     (EncryptionFeaturesEnabled & cnsa2Required) != cnsa2Required) {
                 Limelog("Failing closed in SDP generation: CNSA 2.0 requirements not met\n");

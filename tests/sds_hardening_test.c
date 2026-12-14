@@ -49,6 +49,9 @@ typedef struct _MOCK_RTSP_CFG {
     int sawMicSetup;
     int failVideoSetup;
     int failAnnounce;
+    int useGcmAad;
+    int replayResponseSeq;
+    int sawDescribe;
 } MOCK_RTSP_CFG;
 
 static void writeBe32(uint32_t v, void* out) {
@@ -136,13 +139,27 @@ static void mockRtspServerThread(void* context) {
         int plainLen = (int)plen;
         int decKeyLen = 0;
         const unsigned char* decKey = pltGetActiveAesKey(&decKeyLen);
-        if (plain == NULL || decKey == NULL ||
-            !PltDecryptMessage(decCtx, ALGORITHM_AES_GCM, 0, 0, seq,
-                               (uint8_t*)decKey,
-                               decKeyLen,
-                               iv, sizeof(iv), buf + 8, 16,
-                               buf + sizeof(ENC_RTSP_HDR), (int)plen,
-                               (uint8_t*)plain, &plainLen)) {
+        bool decOk = false;
+        if (plain != NULL && decKey != NULL) {
+            if (cfg->useGcmAad) {
+                uint8_t aad[SDS_GCM_AAD_LEN];
+                PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0, (uint64_t)seq, tl, aad);
+                decOk = PltDecryptMessageAead(decCtx, 0, 0, seq,
+                                              (uint8_t*)decKey, decKeyLen,
+                                              iv, sizeof(iv),
+                                              aad, sizeof(aad),
+                                              buf + 8, 16,
+                                              buf + sizeof(ENC_RTSP_HDR), (int)plen,
+                                              (uint8_t*)plain, &plainLen);
+            } else {
+                decOk = PltDecryptMessage(decCtx, ALGORITHM_AES_GCM, 0, 0, seq,
+                                          (uint8_t*)decKey, decKeyLen,
+                                          iv, sizeof(iv), buf + 8, 16,
+                                          buf + sizeof(ENC_RTSP_HDR), (int)plen,
+                                          (uint8_t*)plain, &plainLen);
+            }
+        }
+        if (!decOk) {
             free(plain);
             close(conn);
             continue;
@@ -151,9 +168,12 @@ static void mockRtspServerThread(void* context) {
 
         char resp[2048];
         int respLen = 0;
+        int isDescribe = 0;
         if (strncmp(plain, "OPTIONS ", 8) == 0) {
             respLen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n");
         } else if (strncmp(plain, "DESCRIBE ", 9) == 0) {
+            cfg->sawDescribe = 1;
+            isDescribe = 1;
             respLen = snprintf(resp, sizeof(resp),
                                "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"
                                "sprop-parameter-sets=AAAAAU\r\n"
@@ -200,19 +220,38 @@ static void mockRtspServerThread(void* context) {
         if (respLen > 0) {
             uint8_t* pkt = malloc(sizeof(ENC_RTSP_HDR) + (size_t)respLen);
             int encLen = respLen;
-            hostSeq++;
-            buildRtspIv(hostSeq, 'H', iv);
-            writeBe32(ENC_BIT | (uint32_t)respLen, pkt);
-            writeBe32(hostSeq, pkt + 4);
+            if (!(cfg->replayResponseSeq && isDescribe && hostSeq > 0)) {
+                hostSeq++;
+            }
+            uint32_t sendSeq = hostSeq;
+            uint32_t respTl = ENC_BIT | (uint32_t)respLen;
+            buildRtspIv(sendSeq, 'H', iv);
+            writeBe32(respTl, pkt);
+            writeBe32(sendSeq, pkt + 4);
             int encKeyLen = 0;
             const unsigned char* encKey = pltGetActiveAesKey(&encKeyLen);
-            if (encKey != NULL &&
-                PltEncryptMessage(encCtx, ALGORITHM_AES_GCM, 0,
-                                  (uint8_t*)encKey,
-                                  encKeyLen,
-                                  iv, sizeof(iv), pkt + 8, 16,
-                                  (uint8_t*)resp, respLen,
-                                  pkt + sizeof(ENC_RTSP_HDR), &encLen)) {
+            bool encOk = false;
+            if (encKey != NULL && pkt != NULL) {
+                if (cfg->useGcmAad) {
+                    uint8_t aad[SDS_GCM_AAD_LEN];
+                    PltBuildGcmAad((uint8_t)'H', (uint8_t)'R', 0,
+                                   (uint64_t)sendSeq, respTl, aad);
+                    encOk = PltEncryptMessageAead(encCtx,
+                                                  (uint8_t*)encKey, encKeyLen,
+                                                  iv, sizeof(iv),
+                                                  aad, sizeof(aad),
+                                                  pkt + 8, 16,
+                                                  (uint8_t*)resp, respLen,
+                                                  pkt + sizeof(ENC_RTSP_HDR), &encLen);
+                } else {
+                    encOk = PltEncryptMessage(encCtx, ALGORITHM_AES_GCM, 0,
+                                              (uint8_t*)encKey, encKeyLen,
+                                              iv, sizeof(iv), pkt + 8, 16,
+                                              (uint8_t*)resp, respLen,
+                                              pkt + sizeof(ENC_RTSP_HDR), &encLen);
+                }
+            }
+            if (encOk) {
                 send(conn, pkt, sizeof(ENC_RTSP_HDR) + (size_t)encLen, 0);
             }
             free(pkt);
@@ -479,6 +518,360 @@ static void testBackToBackRtspHandshakes(void) {
     destroyAudioStream();
 }
 
+
+static void testRtspReplayAndMixedGcmAad(void) {
+    MOCK_RTSP_CFG cfg;
+    PLT_THREAD thread;
+    SERVER_INFORMATION info;
+    char url[64];
+
+    // 1. Replayed RTSP response sequence number (hostSeq=1 reused for DESCRIBE) rejected
+    CHECK(initializeAudioStream() == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.useGcmAad = 1;
+    cfg.replayResponseSeq = 1;
+    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
+                              SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&cfg);
+
+    setupTestGlobals(cfg.port);
+    for (int i = 0; i < 32; i++) {
+        StreamConfig.remoteInputAesKey256[i] = (unsigned char)(0x30 + i);
+    }
+    StreamConfig.remoteInputAesKeyLength = 32;
+    StreamConfig.encryptionFlags = ENCFLG_NONE;
+    StreamConfig.requireCnsa2 = true;
+
+    CHECK(PltCreateThread("rtsp-mock-replay", mockRtspServerThread, &cfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
+    memset(&info, 0, sizeof(info));
+    info.address = "127.0.0.1";
+    info.serverInfoAppVersion = "7.1.431.-1";
+    info.serverCodecModeSupport = SCM_H264;
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) != 0);
+    CHECK(cfg.sawDescribe == 1);
+    CHECK(cfg.sawAnnounce == 0);
+
+    atomic_store(&cfg.stop, true);
+    PltJoinThread(&thread);
+    close(cfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+
+    // 2. Explicit enableGcmAad=true without requireCnsa2 negotiates SS_ENC_GCM_AAD cleanly
+    CHECK(initializeAudioStream() == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.useGcmAad = 1;
+    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_GCM_AAD;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&cfg);
+
+    setupTestGlobals(cfg.port);
+    StreamConfig.enableGcmAad = true;
+    StreamConfig.requireCnsa2 = false;
+
+    CHECK(PltCreateThread("rtsp-mock-opt-aad", mockRtspServerThread, &cfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
+    memset(&info, 0, sizeof(info));
+    info.address = "127.0.0.1";
+    info.serverInfoAppVersion = "7.1.431.-1";
+    info.serverCodecModeSupport = SCM_H264;
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) == 0);
+    CHECK((EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) == SS_ENC_GCM_AAD);
+
+    atomic_store(&cfg.stop, true);
+    PltJoinThread(&thread);
+    close(cfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+
+    // 3. AAD mismatch (client expects AAD, server omits AAD) fails closed
+    CHECK(initializeAudioStream() == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.useGcmAad = 0;
+    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_GCM_AAD;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&cfg);
+
+    setupTestGlobals(cfg.port);
+    StreamConfig.enableGcmAad = true;
+    StreamConfig.requireCnsa2 = false;
+
+    CHECK(PltCreateThread("rtsp-mock-aad-mismatch", mockRtspServerThread, &cfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
+    memset(&info, 0, sizeof(info));
+    info.address = "127.0.0.1";
+    info.serverInfoAppVersion = "7.1.431.-1";
+    info.serverCodecModeSupport = SCM_H264;
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) != 0);
+    CHECK(cfg.sawAnnounce == 0);
+
+    atomic_store(&cfg.stop, true);
+    PltJoinThread(&thread);
+    close(cfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+}
+
+static void testGcmAadDomainSeparationAndReplayWindow(void) {
+    uint8_t aad[SDS_GCM_AAD_LEN];
+    const uint8_t expected[SDS_GCM_AAD_LEN] = {
+        'S', 'D', 'S', 'A', 'A', 'D',
+        SDS_GCM_AAD_VERSION,
+        'H', 'C', 1,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x11, 0x22, 0x33, 0x44
+    };
+    PltBuildGcmAad((uint8_t)'H', (uint8_t)'C', 1, 0x0102030405060708ULL, 0x11223344u, aad);
+    CHECK(memcmp(aad, expected, SDS_GCM_AAD_LEN) == 0);
+
+    unsigned char key256[32];
+    for (int i = 0; i < 32; i++) {
+        key256[i] = (unsigned char)(0xA0 + i);
+    }
+    const unsigned char pt[] = "sds-aead-domain-separation-test";
+    unsigned char ct[sizeof(pt)];
+    unsigned char out[sizeof(pt)];
+    unsigned char tag[16];
+    int ctLen = 0;
+    int outLen = 0;
+
+    PPLT_CRYPTO_CONTEXT enc = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec = PltCreateCryptoContext(1);
+    CHECK(enc != NULL && dec != NULL);
+
+    unsigned char iv[12] = { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'C', 'R' };
+    PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0, 1, 100, aad);
+    CHECK(PltEncryptMessageAead(enc, key256, sizeof(key256), iv, sizeof(iv),
+                                aad, sizeof(aad), tag, sizeof(tag),
+                                pt, (int)(sizeof(pt) - 1), ct, &ctLen));
+
+    // Tampered AAD across several domains must fail AND must not pollute replay window for seq=1
+    for (size_t idx = 0; idx < SDS_GCM_AAD_LEN; idx++) {
+        uint8_t badAad[SDS_GCM_AAD_LEN];
+        memcpy(badAad, aad, sizeof(aad));
+        badAad[idx] ^= 0x01;
+        outLen = sizeof(out);
+        CHECK(!PltDecryptMessageAead(dec, 0, 0, 1, key256, sizeof(key256),
+                                     iv, sizeof(iv), badAad, sizeof(badAad),
+                                     tag, sizeof(tag), ct, ctLen, out, &outLen));
+    }
+
+    // Valid AAD decrypts seq=1 once, then rejects replay
+    outLen = sizeof(out);
+    CHECK(PltDecryptMessageAead(dec, 0, 0, 1, key256, sizeof(key256),
+                                iv, sizeof(iv), aad, sizeof(aad),
+                                tag, sizeof(tag), ct, ctLen, out, &outLen));
+    CHECK(memcmp(out, pt, sizeof(pt) - 1) == 0);
+    outLen = sizeof(out);
+    CHECK(!PltDecryptMessageAead(dec, 0, 0, 1, key256, sizeof(key256),
+                                 iv, sizeof(iv), aad, sizeof(aad),
+                                 tag, sizeof(tag), ct, ctLen, out, &outLen));
+
+    // Seal seq=600, advance window, check boundary at 512 (89 survives, 88 stale)
+    unsigned char pktTag[16];
+    unsigned char pktCt[sizeof(pt)];
+    for (uint32_t s = 2; s <= 600; s++) {
+        if (s != 88 && s != 89 && s != 600) {
+            continue;
+        }
+        unsigned char siv[12] = { (uint8_t)s, (uint8_t)(s >> 8), 0, 0, 0, 0, 0, 0, 0, 0, 'C', 'R' };
+        uint8_t saad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0, s, 100, saad);
+        int scl = 0;
+        CHECK(PltEncryptMessageAead(enc, key256, sizeof(key256), siv, sizeof(siv),
+                                    saad, sizeof(saad), pktTag, sizeof(pktTag),
+                                    pt, (int)(sizeof(pt) - 1), pktCt, &scl));
+        if (s == 600) {
+            outLen = sizeof(out);
+            CHECK(PltDecryptMessageAead(dec, 0, 0, s, key256, sizeof(key256),
+                                        siv, sizeof(siv), saad, sizeof(saad),
+                                        pktTag, sizeof(pktTag), pktCt, scl, out, &outLen));
+        }
+    }
+
+    // seq=88 (600 - 88 = 512 >= REPLAY_WINDOW_SIZE) must be rejected
+    {
+        unsigned char siv[12] = { 88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'C', 'R' };
+        uint8_t saad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0, 88, 100, saad);
+        int scl = 0;
+        CHECK(PltEncryptMessageAead(enc, key256, sizeof(key256), siv, sizeof(siv),
+                                    saad, sizeof(saad), pktTag, sizeof(pktTag),
+                                    pt, (int)(sizeof(pt) - 1), pktCt, &scl));
+        outLen = sizeof(out);
+        CHECK(!PltDecryptMessageAead(dec, 0, 0, 88, key256, sizeof(key256),
+                                     siv, sizeof(siv), saad, sizeof(saad),
+                                     pktTag, sizeof(pktTag), pktCt, scl, out, &outLen));
+    }
+
+    // seq=89 (600 - 89 = 511 < REPLAY_WINDOW_SIZE) succeeds once and then fails replay
+    {
+        unsigned char siv[12] = { 89, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'C', 'R' };
+        uint8_t saad[SDS_GCM_AAD_LEN];
+        PltBuildGcmAad((uint8_t)'C', (uint8_t)'R', 0, 89, 100, saad);
+        int scl = 0;
+        CHECK(PltEncryptMessageAead(enc, key256, sizeof(key256), siv, sizeof(siv),
+                                    saad, sizeof(saad), pktTag, sizeof(pktTag),
+                                    pt, (int)(sizeof(pt) - 1), pktCt, &scl));
+        outLen = sizeof(out);
+        CHECK(PltDecryptMessageAead(dec, 0, 0, 89, key256, sizeof(key256),
+                                    siv, sizeof(siv), saad, sizeof(saad),
+                                    pktTag, sizeof(pktTag), pktCt, scl, out, &outLen));
+        outLen = sizeof(out);
+        CHECK(!PltDecryptMessageAead(dec, 0, 0, 89, key256, sizeof(key256),
+                                     siv, sizeof(siv), saad, sizeof(saad),
+                                     pktTag, sizeof(pktTag), pktCt, scl, out, &outLen));
+    }
+
+    PltDestroyCryptoContext(enc);
+    PltDestroyCryptoContext(dec);
+}
+
+static void testControlPacketAadTamperAndReplay(void) {
+    unsigned char key256[32];
+    for (int i = 0; i < 32; i++) {
+        key256[i] = (unsigned char)(0x55 + i);
+    }
+
+    PPLT_CRYPTO_CONTEXT enc = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec = PltCreateCryptoContext(1);
+    CHECK(enc != NULL && dec != NULL);
+
+    const unsigned char payload[] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    unsigned char pkt1[128];
+    unsigned char pkt40[128];
+    unsigned char pkt38[128];
+    unsigned char pkt550[128];
+    int pkt1Len = sizeof(pkt1);
+    int pkt40Len = sizeof(pkt40);
+    int pkt38Len = sizeof(pkt38);
+    int pkt550Len = sizeof(pkt550);
+
+    CHECK(ctlSealEncryptedControlPacket(enc, key256, sizeof(key256), true, true, 1, 0x0206, payload, sizeof(payload), pkt1, &pkt1Len));
+    CHECK(ctlSealEncryptedControlPacket(enc, key256, sizeof(key256), true, true, 38, 0x0206, payload, sizeof(payload), pkt38, &pkt38Len));
+    CHECK(ctlSealEncryptedControlPacket(enc, key256, sizeof(key256), true, true, 40, 0x0206, payload, sizeof(payload), pkt40, &pkt40Len));
+    CHECK(ctlSealEncryptedControlPacket(enc, key256, sizeof(key256), true, true, 550, 0x0206, payload, sizeof(payload), pkt550, &pkt550Len));
+
+    bool hasMaxSeq = false;
+    uint32_t maxSeq = 0;
+    uint16_t outType = 0;
+    unsigned char outPay[64];
+    int outPayLen = sizeof(outPay);
+    uint32_t outSeq = 0;
+
+    // AAD disabled on receiver rejects AAD-sealed packet
+    CHECK(!ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, false, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(!hasMaxSeq);
+
+    // Trailing garbage triggers exact length check rejection
+    unsigned char overlong[128];
+    memcpy(overlong, pkt1, (size_t)pkt1Len);
+    overlong[pkt1Len] = 0xAA;
+    outPayLen = sizeof(outPay);
+    CHECK(!ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, overlong, pkt1Len + 1, &outType, outPay, &outPayLen, &outSeq));
+
+    // Normal unseal seq=1 succeeds, replay fails
+    outPayLen = sizeof(outPay);
+    CHECK(ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(hasMaxSeq && maxSeq == 1 && outType == 0x0206 && outSeq == 1);
+    CHECK(outPayLen == (int)sizeof(payload) && memcmp(outPay, payload, sizeof(payload)) == 0);
+
+    outPayLen = sizeof(outPay);
+    CHECK(!ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+
+    // Advance window to 550
+    outPayLen = sizeof(outPay);
+    CHECK(ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt550, pkt550Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(maxSeq == 550);
+
+    // seq=40 within 512 window succeeds once and rejects replay; seq=38 outside window rejected
+    outPayLen = sizeof(outPay);
+    CHECK(ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt40, pkt40Len, &outType, outPay, &outPayLen, &outSeq));
+    outPayLen = sizeof(outPay);
+    CHECK(!ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt40, pkt40Len, &outType, outPay, &outPayLen, &outSeq));
+    outPayLen = sizeof(outPay);
+    CHECK(!ctlUnsealEncryptedControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt38, pkt38Len, &outType, outPay, &outPayLen, &outSeq));
+
+    // Non-wrapping 32-bit guard rejects wraparound packet seq=1 even at huge maxSeq
+    uint32_t hugeMax = 0xFFFFFFFCu;
+    bool hugeHas = true;
+    outPayLen = sizeof(outPay);
+    unsigned char pkt1Fresh[128];
+    int pkt1FreshLen = sizeof(pkt1Fresh);
+    PPLT_CRYPTO_CONTEXT enc2 = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec2 = PltCreateCryptoContext(1);
+    CHECK(ctlSealEncryptedControlPacket(enc2, key256, sizeof(key256), true, true, 1, 0x0206, payload, sizeof(payload), pkt1Fresh, &pkt1FreshLen));
+    CHECK(!ctlUnsealEncryptedControlPacket(dec2, key256, sizeof(key256), true, true, &hugeHas, &hugeMax, pkt1Fresh, pkt1FreshLen, &outType, outPay, &outPayLen, &outSeq));
+
+    PltDestroyCryptoContext(enc);
+    PltDestroyCryptoContext(dec);
+    PltDestroyCryptoContext(enc2);
+    PltDestroyCryptoContext(dec2);
+}
+
+static void testAudioGcmAadProtection(void) {
+    unsigned char key256[32];
+    for (int i = 0; i < 32; i++) {
+        key256[i] = (unsigned char)(0x21 + i);
+    }
+    const unsigned char opusPt[] = "opus-frame-with-gcm-aad-binding";
+    unsigned char pkt[8 + 16 + sizeof(opusPt)];
+    unsigned char iv[12] = { 0 };
+    uint64_t ctr = 17;
+    for (int i = 0; i < 8; i++) {
+        pkt[i] = (unsigned char)((ctr >> (56 - i * 8)) & 0xFFu);
+    }
+    memcpy(iv, pkt, 8);
+    iv[10] = (unsigned char)'H';
+    iv[11] = (unsigned char)'A';
+
+    PPLT_CRYPTO_CONTEXT enc = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec = PltCreateCryptoContext(1);
+    CHECK(enc != NULL && dec != NULL);
+
+    uint8_t aad[SDS_GCM_AAD_LEN];
+    PltBuildGcmAad((uint8_t)'H', (uint8_t)'A', 0, ctr, (uint32_t)(sizeof(opusPt) - 1), aad);
+    int ctLen = 0;
+    CHECK(PltEncryptMessageAead(enc, key256, sizeof(key256), iv, sizeof(iv),
+                                aad, sizeof(aad), pkt + 8, 16,
+                                opusPt, (int)(sizeof(opusPt) - 1),
+                                pkt + 24, &ctLen));
+
+    bool hasCtr = false;
+    uint64_t maxCtr = 0;
+    unsigned char out[sizeof(opusPt)];
+    int outLen = sizeof(out);
+
+    // Without useGcmAad=true, AAD-sealed packet must fail
+    CHECK(!audioDecryptGcmPacketEx(dec, key256, sizeof(key256), false, pkt, 24 + ctLen, &hasCtr, &maxCtr, out, &outLen));
+    CHECK(!hasCtr);
+
+    // With useGcmAad=true, decrypts once and rejects replay
+    outLen = sizeof(out);
+    CHECK(audioDecryptGcmPacketEx(dec, key256, sizeof(key256), true, pkt, 24 + ctLen, &hasCtr, &maxCtr, out, &outLen));
+    CHECK(hasCtr && maxCtr == 17 && outLen == ctLen && memcmp(out, opusPt, (size_t)ctLen) == 0);
+
+    outLen = sizeof(out);
+    CHECK(!audioDecryptGcmPacketEx(dec, key256, sizeof(key256), true, pkt, 24 + ctLen, &hasCtr, &maxCtr, out, &outLen));
+
+    PltDestroyCryptoContext(enc);
+    PltDestroyCryptoContext(dec);
+}
+
 static void testResolveHostNameNumericOnly(void) {
     struct sockaddr_storage addr;
     SOCKADDR_LEN addrLen = 0;
@@ -497,7 +890,8 @@ static void testCnsa2DowngradeRejected(void) {
 
     CHECK(initializeAudioStream() == 0);
     memset(&cfg, 0, sizeof(cfg));
-    // Host omits SS_ENC_AES_256_GCM and SS_ENC_AUDIO_GCM (attempting downgrade to 128-bit / CBC audio)
+    // Host uses AAD on RTSP but omits SS_ENC_AES_256_GCM / SS_ENC_AUDIO_GCM / SS_ENC_GCM_AAD
+    cfg.useGcmAad = 1;
     cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO;
     cfg.audioTransport = "unicast;server_port=48000";
     cfg.videoTransport = "unicast;server_port=47998";
@@ -522,6 +916,44 @@ static void testCnsa2DowngradeRejected(void) {
     info.rtspSessionUrl = url;
 
     CHECK(performRtspHandshake(&info) != 0);
+    CHECK(cfg.sawDescribe == 1);
+    CHECK(cfg.sawAnnounce == 0);
+
+    atomic_store(&cfg.stop, true);
+    PltJoinThread(&thread);
+    close(cfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+
+    // Missing ONLY SS_ENC_GCM_AAD must also fail closed when requireCnsa2=true
+    CHECK(initializeAudioStream() == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.useGcmAad = 1;
+    cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
+                              SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+    cfg.audioTransport = "unicast;server_port=48000";
+    cfg.videoTransport = "unicast;server_port=47998";
+    cfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&cfg);
+
+    setupTestGlobals(cfg.port);
+    for (int i = 0; i < 32; i++) {
+        StreamConfig.remoteInputAesKey256[i] = (unsigned char)(0x30 + i);
+    }
+    StreamConfig.remoteInputAesKeyLength = 32;
+    StreamConfig.encryptionFlags = ENCFLG_NONE;
+    StreamConfig.requireCnsa2 = true;
+
+    CHECK(PltCreateThread("rtsp-mock-cnsa2-noaad", mockRtspServerThread, &cfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", cfg.port);
+    memset(&info, 0, sizeof(info));
+    info.address = "127.0.0.1";
+    info.serverInfoAppVersion = "7.1.431.-1";
+    info.serverCodecModeSupport = SCM_H264;
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) != 0);
+    CHECK(cfg.sawDescribe == 1);
     CHECK(cfg.sawAnnounce == 0);
 
     atomic_store(&cfg.stop, true);
@@ -539,8 +971,9 @@ static void testCnsa2FullEncryptionAccepted(void) {
 
     CHECK(initializeAudioStream() == 0);
     memset(&cfg, 0, sizeof(cfg));
+    cfg.useGcmAad = 1;
     cfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
-                              SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+                              SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
     cfg.audioTransport = "unicast;server_port=48000";
     cfg.videoTransport = "unicast;server_port=47998";
     cfg.controlTransport = "unicast;server_port=47999";
@@ -566,8 +999,8 @@ static void testCnsa2FullEncryptionAccepted(void) {
     CHECK(performRtspHandshake(&info) == 0);
     CHECK(cfg.sawAnnounce == 1);
     CHECK(cfg.sawPlay == 1);
-    CHECK((EncryptionFeaturesEnabled & (SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM)) ==
-          (SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM));
+    CHECK((EncryptionFeaturesEnabled & (SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD)) ==
+          (SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD));
 
     atomic_store(&cfg.stop, true);
     PltJoinThread(&thread);
@@ -775,6 +1208,10 @@ int main(void) {
     testBackToBackRtspHandshakes();
     testCnsa2DowngradeRejected();
     testCnsa2FullEncryptionAccepted();
+    testRtspReplayAndMixedGcmAad();
+    testGcmAadDomainSeparationAndReplayWindow();
+    testControlPacketAadTamperAndReplay();
+    testAudioGcmAadProtection();
     testAes256GcmRoundTripTamperAndReplay();
     testAudioGcmMonotonicNonceAndReplayProtection();
     testResolveHostNameNumericOnly();
