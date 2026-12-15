@@ -273,8 +273,10 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
     int dataLength = packet->header.size - sizeof(*rtp);
     if (AudioEncryptionEnabled) {
         int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+        const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_AUDIO, keyScratch, &keyLen);
         if (activeKey == NULL) {
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
             return;
         }
 
@@ -284,12 +286,14 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
         LC_ASSERT(dataLength <= MAX_PACKET_SIZE);
 
         if (EncryptionFeaturesEnabled & SS_ENC_AUDIO_GCM) {
-            if (!audioDecryptGcmPacketEx(audioDecryptionCtx,
-                                         activeKey, keyLen,
-                                         (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
-                                         (const unsigned char*)(rtp + 1), dataLength,
-                                         &hasAudioGcmCounter, &maxAudioGcmCounter,
-                                         decryptedOpusData, &dataLength)) {
+            bool audioDecOk = audioDecryptGcmPacketEx(audioDecryptionCtx,
+                                                      activeKey, keyLen,
+                                                      (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+                                                      (const unsigned char*)(rtp + 1), dataLength,
+                                                      &hasAudioGcmCounter, &maxAudioGcmCounter,
+                                                      decryptedOpusData, &dataLength);
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+            if (!audioDecOk) {
                 Limelog("Failed to GCM-decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
                 LC_ASSERT_VT(false);
                 return;
@@ -300,6 +304,7 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
 
             // Reject legacy CBC audio when CNSA 2.0 is required
             if (StreamConfig.requireCnsa2) {
+                PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
                 Limelog("Refusing legacy CBC audio packet when CNSA 2.0 is required\n");
                 return;
             }
@@ -310,12 +315,14 @@ static void decodeInputData(PQUEUED_AUDIO_PACKET packet) {
 
             memcpy(iv, &ivSeq, sizeof(ivSeq));
 
-            if (!PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
-                                   (unsigned char*)activeKey, keyLen,
-                                   iv, sizeof(iv),
-                                   NULL, 0,
-                                   (unsigned char*)(rtp + 1), dataLength,
-                                   decryptedOpusData, &dataLength)) {
+            bool cbcOk = PltDecryptMessage(audioDecryptionCtx, ALGORITHM_AES_CBC, CIPHER_FLAG_RESET_IV | CIPHER_FLAG_FINISH, 0, ivSeq,
+                                           (unsigned char*)activeKey, keyLen,
+                                           iv, sizeof(iv),
+                                           NULL, 0,
+                                           (unsigned char*)(rtp + 1), dataLength,
+                                           decryptedOpusData, &dataLength);
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+            if (!cbcOk) {
                 Limelog("Failed to decrypt audio packet (sequence number: %u)\n", rtp->sequenceNumber);
                 LC_ASSERT_VT(false);
                 return;

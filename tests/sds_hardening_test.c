@@ -52,6 +52,8 @@ typedef struct _MOCK_RTSP_CFG {
     int useGcmAad;
     int replayResponseSeq;
     int sawDescribe;
+    int useChannelKdf;
+    unsigned char rtspKey[SDS_CHANNEL_KEY_LEN];
 } MOCK_RTSP_CFG;
 
 static void writeBe32(uint32_t v, void* out) {
@@ -138,7 +140,10 @@ static void mockRtspServerThread(void* context) {
         char* plain = malloc(plen + 1);
         int plainLen = (int)plen;
         int decKeyLen = 0;
-        const unsigned char* decKey = pltGetActiveAesKey(&decKeyLen);
+        const unsigned char* decKey = cfg->useChannelKdf ? cfg->rtspKey : pltGetActiveAesKey(&decKeyLen);
+        if (cfg->useChannelKdf) {
+            decKeyLen = SDS_CHANNEL_KEY_LEN;
+        }
         bool decOk = false;
         if (plain != NULL && decKey != NULL) {
             if (cfg->useGcmAad) {
@@ -229,7 +234,10 @@ static void mockRtspServerThread(void* context) {
             writeBe32(respTl, pkt);
             writeBe32(sendSeq, pkt + 4);
             int encKeyLen = 0;
-            const unsigned char* encKey = pltGetActiveAesKey(&encKeyLen);
+            const unsigned char* encKey = cfg->useChannelKdf ? cfg->rtspKey : pltGetActiveAesKey(&encKeyLen);
+            if (cfg->useChannelKdf) {
+                encKeyLen = SDS_CHANNEL_KEY_LEN;
+            }
             bool encOk = false;
             if (encKey != NULL && pkt != NULL) {
                 if (cfg->useGcmAad) {
@@ -1156,8 +1164,254 @@ static void testLiStopConnectionZerosSecrets(void) {
         CHECK(StreamConfig.remoteInputAesKey256[i] == 0);
     }
     CHECK(StreamConfig.remoteInputAesKeyLength == 0);
-    CHECK(StreamConfig.requireCnsa2 == false);
-    CHECK(pltGetActiveAesKey(NULL) != NULL);
+    CHECK(StreamConfig.requireCnsa2 == true);
+    CHECK(StreamConfig.enableGcmAad == true);
+    CHECK(StreamConfig.enableChannelKdf == false);
+    CHECK(pltGetActiveAesKey(NULL) == NULL);
+}
+
+static void testLiInitializeStreamConfigurationDefaults(void) {
+    STREAM_CONFIGURATION cfg;
+    memset(&cfg, 0xA5, sizeof(cfg));
+    LiInitializeStreamConfiguration(&cfg);
+    CHECK(cfg.requireCnsa2 == true);
+    CHECK(cfg.enableGcmAad == true);
+    CHECK(cfg.enableChannelKdf == false);
+    CHECK(cfg.remoteInputAesKeyLength == 0);
+
+    // Explicit legacy opt-out works and sticks
+    cfg.requireCnsa2 = false;
+    cfg.enableGcmAad = false;
+    CHECK(cfg.requireCnsa2 == false);
+    CHECK(cfg.enableGcmAad == false);
+}
+
+static void testJumboControlPacketRoundTripTamperReplayAndBounds(void) {
+    unsigned char key256[32];
+    for (int i = 0; i < 32; i++) {
+        key256[i] = (unsigned char)(0x71 + i);
+    }
+
+    PPLT_CRYPTO_CONTEXT enc = PltCreateCryptoContext(0);
+    PPLT_CRYPTO_CONTEXT dec = PltCreateCryptoContext(1);
+    CHECK(enc != NULL && dec != NULL);
+
+    // Payload > 64 KiB forces 0x0002 jumbo framing cleanly
+    const unsigned int payloadLen = 70000;
+    unsigned char* payload = (unsigned char*)malloc(payloadLen);
+    unsigned char* pkt1 = (unsigned char*)malloc(payloadLen + 128);
+    unsigned char* pkt40 = (unsigned char*)malloc(payloadLen + 128);
+    unsigned char* pkt38 = (unsigned char*)malloc(payloadLen + 128);
+    unsigned char* pkt550 = (unsigned char*)malloc(payloadLen + 128);
+    unsigned char* outPay = (unsigned char*)malloc(payloadLen + 128);
+    CHECK(payload != NULL && pkt1 != NULL && pkt40 != NULL && pkt38 != NULL && pkt550 != NULL && outPay != NULL);
+
+    for (unsigned int i = 0; i < payloadLen; i++) {
+        payload[i] = (unsigned char)((i * 131u + 7u) & 0xFFu);
+    }
+
+    int pkt1Len = (int)(payloadLen + 128);
+    int pkt40Len = (int)(payloadLen + 128);
+    int pkt38Len = (int)(payloadLen + 128);
+    int pkt550Len = (int)(payloadLen + 128);
+
+    CHECK(ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 1, 0x0305, payload, payloadLen, pkt1, &pkt1Len));
+    CHECK(ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 38, 0x0305, payload, 128, pkt38, &pkt38Len));
+    CHECK(ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 40, 0x0305, payload, 128, pkt40, &pkt40Len));
+    CHECK(ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 550, 0x0305, payload, 128, pkt550, &pkt550Len));
+
+    bool hasMaxSeq = false;
+    uint32_t maxSeq = 0;
+    uint16_t outType = 0;
+    int outPayLen = (int)(payloadLen + 128);
+    uint32_t outSeq = 0;
+
+    // AAD disabled on receiver rejects AAD-sealed jumbo packet without touching replay window
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, false, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(!hasMaxSeq);
+
+    // Wrong outer header type (0x0001 instead of 0x0002) rejected
+    unsigned char badHdr[256];
+    memcpy(badHdr, pkt38, (size_t)pkt38Len);
+    badHdr[0] = 0x01;
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, badHdr, pkt38Len, &outType, outPay, &outPayLen, &outSeq));
+
+    // Trailing byte / length mismatch rejected
+    unsigned char overlong[256];
+    memcpy(overlong, pkt38, (size_t)pkt38Len);
+    overlong[pkt38Len] = 0x5A;
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, overlong, pkt38Len + 1, &outType, outPay, &outPayLen, &outSeq));
+
+    // Tampered ciphertext rejected
+    pkt1[pkt1Len - 1] ^= 0x01;
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+    pkt1[pkt1Len - 1] ^= 0x01;
+
+    // Valid jumbo unseal recovers >64 KiB payload accurately and blocks replay
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(hasMaxSeq && maxSeq == 1 && outType == 0x0305 && outSeq == 1);
+    CHECK(outPayLen == (int)payloadLen && memcmp(outPay, payload, payloadLen) == 0);
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
+
+    // 512-entry replay window check (550 advances maxSeq, 40 allowed once, 38 rejected)
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt550, pkt550Len, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(maxSeq == 550);
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt40, pkt40Len, &outType, outPay, &outPayLen, &outSeq));
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt40, pkt40Len, &outType, outPay, &outPayLen, &outSeq));
+    outPayLen = (int)(payloadLen + 128);
+    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, pkt38, pkt38Len, &outType, outPay, &outPayLen, &outSeq));
+
+    // Integer overflow / > 32 MiB jumbo length guard rejects safely
+    int hugeOutLen = (int)(payloadLen + 128);
+    CHECK(!ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 600, 0x0305, payload, 0xFFFFFFFFu, outPay, &hugeOutLen));
+
+    free(payload);
+    free(pkt1);
+    free(pkt40);
+    free(pkt38);
+    free(pkt550);
+    free(outPay);
+    PltDestroyCryptoContext(enc);
+    PltDestroyCryptoContext(dec);
+}
+
+static void testHkdfSha384AndRtspChannelKeyHandshake(void) {
+    // 1. Verify PltHkdfSha384 derives distinct 256-bit keys matching pltResolveChannelAesKey
+    unsigned char master[32];
+    unsigned char salt[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    for (int i = 0; i < 32; i++) {
+        master[i] = (unsigned char)(0x11 + i);
+    }
+
+    STREAM_CONFIGURATION cfg;
+    LiInitializeStreamConfiguration(&cfg);
+    memcpy(cfg.remoteInputAesKey256, master, sizeof(master));
+    cfg.remoteInputAesKeyLength = 32;
+    memcpy(cfg.remoteInputAesIv, salt, sizeof(salt));
+    cfg.enableChannelKdf = true;
+
+    unsigned char kCtrl[32], kVid[32], kAud[32], kMic[32], kRtsp[32];
+    unsigned char refRtsp[32];
+    int len = 0;
+    CHECK(pltResolveChannelAesKey(&cfg, PLT_CHANNEL_CONTROL, kCtrl, &len) == kCtrl && len == 32);
+    CHECK(pltResolveChannelAesKey(&cfg, PLT_CHANNEL_VIDEO, kVid, &len) == kVid && len == 32);
+    CHECK(pltResolveChannelAesKey(&cfg, PLT_CHANNEL_AUDIO, kAud, &len) == kAud && len == 32);
+    CHECK(pltResolveChannelAesKey(&cfg, PLT_CHANNEL_MIC, kMic, &len) == kMic && len == 32);
+    CHECK(pltResolveChannelAesKey(&cfg, PLT_CHANNEL_RTSP, kRtsp, &len) == kRtsp && len == 32);
+
+    const char* rtspInfo = "sds-stream-rtsp-v2";
+    CHECK(PltHkdfSha384(master, sizeof(master), salt, sizeof(salt),
+                         (const unsigned char*)rtspInfo, strlen(rtspInfo),
+                         refRtsp, sizeof(refRtsp)));
+    CHECK(memcmp(kRtsp, refRtsp, 32) == 0);
+    CHECK(memcmp(kCtrl, kVid, 32) != 0);
+    CHECK(memcmp(kCtrl, kAud, 32) != 0);
+    CHECK(memcmp(kCtrl, kMic, 32) != 0);
+    CHECK(memcmp(kCtrl, kRtsp, 32) != 0);
+    CHECK(memcmp(kRtsp, master, 32) != 0);
+
+    // 2. End-to-end encrypted RTSP handshake using derived rtsp_key when enableChannelKdf=true
+    CHECK(initializeAudioStream() == 0);
+    MOCK_RTSP_CFG rtspCfg;
+    PLT_THREAD thread;
+    SERVER_INFORMATION info;
+    char url[64];
+    memset(&rtspCfg, 0, sizeof(rtspCfg));
+    rtspCfg.useGcmAad = 1;
+    rtspCfg.useChannelKdf = 1;
+    memcpy(rtspCfg.rtspKey, kRtsp, sizeof(kRtsp));
+    rtspCfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
+                                  SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
+    rtspCfg.audioTransport = "unicast;server_port=48000";
+    rtspCfg.videoTransport = "unicast;server_port=47998";
+    rtspCfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&rtspCfg);
+
+    setupTestGlobals(rtspCfg.port);
+    memcpy(StreamConfig.remoteInputAesKey256, master, sizeof(master));
+    StreamConfig.remoteInputAesKeyLength = 32;
+    memcpy(StreamConfig.remoteInputAesIv, salt, sizeof(salt));
+    StreamConfig.encryptionFlags = ENCFLG_NONE;
+    StreamConfig.requireCnsa2 = true;
+    StreamConfig.enableGcmAad = true;
+    StreamConfig.enableChannelKdf = true;
+
+    CHECK(PltCreateThread("rtsp-mock-kdf", mockRtspServerThread, &rtspCfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", rtspCfg.port);
+    memset(&info, 0, sizeof(info));
+    info.address = "127.0.0.1";
+    info.serverInfoAppVersion = "7.1.431.-1";
+    info.serverCodecModeSupport = SCM_H264;
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) == 0);
+    CHECK(rtspCfg.sawAnnounce == 1 && rtspCfg.sawPlay == 1);
+
+    atomic_store(&rtspCfg.stop, true);
+    PltJoinThread(&thread);
+    close(rtspCfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+
+    // 3. Mismatched raw master key on server fails closed when client enableChannelKdf=true
+    CHECK(initializeAudioStream() == 0);
+    memset(&rtspCfg, 0, sizeof(rtspCfg));
+    rtspCfg.useGcmAad = 1;
+    rtspCfg.useChannelKdf = 0; // Server incorrectly uses raw master key
+    rtspCfg.encryptionSupported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO |
+                                  SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
+    rtspCfg.audioTransport = "unicast;server_port=48000";
+    rtspCfg.videoTransport = "unicast;server_port=47998";
+    rtspCfg.controlTransport = "unicast;server_port=47999";
+    initMockServer(&rtspCfg);
+
+    setupTestGlobals(rtspCfg.port);
+    memcpy(StreamConfig.remoteInputAesKey256, master, sizeof(master));
+    StreamConfig.remoteInputAesKeyLength = 32;
+    memcpy(StreamConfig.remoteInputAesIv, salt, sizeof(salt));
+    StreamConfig.encryptionFlags = ENCFLG_NONE;
+    StreamConfig.requireCnsa2 = true;
+    StreamConfig.enableGcmAad = true;
+    StreamConfig.enableChannelKdf = true;
+
+    CHECK(PltCreateThread("rtsp-mock-kdf-mismatch", mockRtspServerThread, &rtspCfg, &thread) == 0);
+    snprintf(url, sizeof(url), "rtspenc://127.0.0.1:%u", rtspCfg.port);
+    info.rtspSessionUrl = url;
+
+    CHECK(performRtspHandshake(&info) != 0);
+    CHECK(rtspCfg.sawAnnounce == 0);
+
+    atomic_store(&rtspCfg.stop, true);
+    PltJoinThread(&thread);
+    close(rtspCfg.listenFd);
+    destroyAudioStream();
+    LiStopConnection();
+}
+
+static void testFailClosedUnencryptedControlAndInputWhenCnsa2Required(void) {
+    int savedVer[4];
+    memcpy(savedVer, AppVersionQuad, sizeof(savedVer));
+
+    LiInitializeStreamConfiguration(&StreamConfig);
+    CHECK(StreamConfig.requireCnsa2 == true);
+
+    AppVersionQuad[0] = 7;
+    AppVersionQuad[1] = 1;
+    AppVersionQuad[2] = 430;
+    AppVersionQuad[3] = 0;
+    CHECK(initializeControlStream() == -1);
+    CHECK(initializeInputStream() == -1);
+
+    memcpy(AppVersionQuad, savedVer, sizeof(savedVer));
+    LiStopConnection();
 }
 
 static void testStringifyPortFlagsBounds(void) {
@@ -1216,6 +1470,10 @@ int main(void) {
     testAudioGcmMonotonicNonceAndReplayProtection();
     testResolveHostNameNumericOnly();
     testLiStopConnectionZerosSecrets();
+    testLiInitializeStreamConfigurationDefaults();
+    testFailClosedUnencryptedControlAndInputWhenCnsa2Required();
+    testJumboControlPacketRoundTripTamperReplayAndBounds();
+    testHkdfSha384AndRtspChannelKeyHandshake();
     testStringifyPortFlagsBounds();
 
     cleanupPlatform();

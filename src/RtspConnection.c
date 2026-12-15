@@ -148,8 +148,10 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
 
     {
         int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+        const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_RTSP, keyScratch, &keyLen);
         if (activeKey == NULL) {
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
             free(serializedMessage);
             free(encryptedMessage);
             return NULL;
@@ -174,6 +176,7 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
                                         (uint8_t*)serializedMessage, plaintextLen,
                                         (uint8_t*)(encryptedMessage + 1), messageLen);
         }
+        PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
     }
     free(serializedMessage);
 
@@ -253,8 +256,10 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
 
         {
             int keyLen = 0;
-            const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+            unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+            const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_RTSP, keyScratch, &keyLen);
             if (activeKey == NULL) {
+                PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
                 free(decryptedMessage);
                 return false;
             }
@@ -278,6 +283,7 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
                                             (uint8_t*)(encryptedMessage + 1), decryptedMessageLen,
                                             (uint8_t*)decryptedMessage, &decryptedMessageLen);
             }
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
             if (success) {
                 hasDecryptionSequenceNumber = true;
                 lastDecryptionSequenceNumber = seq;
@@ -743,8 +749,8 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
 
         if (StreamConfig.requireCnsa2 &&
                 (StreamConfig.remoteInputAesKeyLength != 32 ||
-                 (EncryptionFeaturesEnabled & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM)) !=
-                 (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM))) {
+                 (EncryptionFeaturesEnabled & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD)) !=
+                 (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD))) {
             Limelog("Refusing RTSP ANNOUNCE: CNSA 2.0 required (enabled=0x%x, keyLen=%d)\n",
                     EncryptionFeaturesEnabled, StreamConfig.remoteInputAesKeyLength);
             goto FreeMessage;

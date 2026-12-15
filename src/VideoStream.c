@@ -220,7 +220,8 @@ static void VideoReceiveThreadProc(void* context) {
 
             // Replay detection is handled by the check above and in the RtpFecQueue
             int keyLen = 0;
-            const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+            unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+            const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_VIDEO, keyScratch, &keyLen);
             bool decOk = false;
             if (activeKey != NULL) {
                 if (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) {
@@ -248,6 +249,7 @@ static void VideoReceiveThreadProc(void* context) {
                                               (unsigned char*)buffer, &err);
                 }
             }
+            PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
             if (!decOk) {
                 Limelog("Failed to decrypt video packet!\n");
                 continue;

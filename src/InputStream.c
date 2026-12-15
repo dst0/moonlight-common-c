@@ -100,6 +100,14 @@ int initializeInputStream(void) {
 
     cryptoContext = PltCreateCryptoContext(0);
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
+    if (StreamConfig.requireCnsa2 && !encryptedControlStream) {
+        Limelog("Refusing unencrypted input control stream when CNSA 2.0 is required\n");
+        PltDestroyCryptoContext(cryptoContext);
+        cryptoContext = NULL;
+        LbqDestroyLinkedBlockingQueue(&packetHolderFreeList);
+        LbqDestroyLinkedBlockingQueue(&packetQueue);
+        return -1;
+    }
 
     // FIXME: Unsure if this is exactly right, but it's probably good enough.
     //
@@ -251,6 +259,9 @@ static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
     // On GFE 3.22, the entire control stream is encrypted (and support for separate RI encrypted)
     // has been removed. We send the plaintext packet through and the control stream code will do
     // the encryption.
+    if (StreamConfig.requireCnsa2 && !encryptedControlStream) {
+        return false;
+    }
     if (encryptedControlStream) {
         err = (SOCK_RET)sendInputPacketOnControlStream((unsigned char*)&holder->packet,
                                                         PACKET_SIZE(holder),

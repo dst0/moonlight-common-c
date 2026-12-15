@@ -107,6 +107,10 @@ typedef struct _STREAM_CONFIGURATION {
     int remoteInputAesKeyLength;
     bool requireCnsa2;
     bool enableGcmAad;
+    // Derive independent 256-bit per-channel session keys (control, video, audio, mic, rtsp)
+    // via RFC 5869 HKDF-SHA384 from remoteInputAesKey256 and 4-byte remoteInputAesIv[0..3]
+    // salt when true and remoteInputAesKeyLength == 32.
+    bool enableChannelKdf;
 
     // secure-desktop-stream: request the encrypted microphone stream. It is only set up
     // when the host advertises LI_FF_SDS_MIC in its feature flags; if the host lacks support
