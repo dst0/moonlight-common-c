@@ -4,7 +4,9 @@
 #include <psa/crypto.h>
 #include <stdlib.h>
 #else
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 #endif
 
@@ -861,4 +863,233 @@ void PltGenerateRandomData(unsigned char* data, int length) {
 #else
     RAND_bytes(data, length);
 #endif
+}
+
+#define SDS_SHA384_DIGEST_LEN 48
+
+void PltSecureZeroMemory(void* ptr, size_t len) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+#ifdef USE_PSA_CRYPTO
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+#else
+    OPENSSL_cleanse(ptr, len);
+#endif
+}
+
+static bool hmacSha384Compute(const unsigned char* key, size_t keyLen,
+                              const unsigned char* data, size_t dataLen,
+                              unsigned char outMac[SDS_SHA384_DIGEST_LEN]) {
+#ifdef USE_PSA_CRYPTO
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        return false;
+    }
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_HMAC);
+    psa_set_key_bits(&attrs, keyLen * 8);
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attrs, PSA_ALG_HMAC(PSA_ALG_SHA_384));
+
+    psa_key_id_t keyId = PSA_KEY_ID_NULL;
+    if (psa_import_key(&attrs, key, keyLen, &keyId) != PSA_SUCCESS) {
+        psa_reset_key_attributes(&attrs);
+        return false;
+    }
+    psa_reset_key_attributes(&attrs);
+
+    size_t macLen = 0;
+    psa_status_t st = psa_mac_compute(keyId, PSA_ALG_HMAC(PSA_ALG_SHA_384),
+                                      data, dataLen,
+                                      outMac, SDS_SHA384_DIGEST_LEN, &macLen);
+    psa_destroy_key(keyId);
+    return st == PSA_SUCCESS && macLen == SDS_SHA384_DIGEST_LEN;
+#else
+    unsigned int macLen = 0;
+    unsigned char* res = HMAC(EVP_sha384(),
+                              key, (int)keyLen,
+                              data, dataLen,
+                              outMac, &macLen);
+    return res != NULL && macLen == SDS_SHA384_DIGEST_LEN;
+#endif
+}
+
+bool PltHkdfSha384(const unsigned char* ikm, size_t ikmLen,
+                   const unsigned char* salt, size_t saltLen,
+                   const unsigned char* info, size_t infoLen,
+                   unsigned char* outKey, size_t outLen) {
+    if (ikm == NULL || ikmLen == 0 || outKey == NULL || outLen == 0) {
+        return false;
+    }
+    if ((saltLen > 0 && salt == NULL) || (infoLen > 0 && info == NULL)) {
+        return false;
+    }
+    if (outLen > 255u * SDS_SHA384_DIGEST_LEN) {
+        return false;
+    }
+
+    // RFC 5869 Section 2.2: Extract
+    unsigned char zeroSalt[SDS_SHA384_DIGEST_LEN] = { 0 };
+    const unsigned char* effectiveSalt = (salt != NULL && saltLen > 0) ? salt : zeroSalt;
+    size_t effectiveSaltLen = (salt != NULL && saltLen > 0) ? saltLen : sizeof(zeroSalt);
+
+    unsigned char prk[SDS_SHA384_DIGEST_LEN];
+    if (!hmacSha384Compute(effectiveSalt, effectiveSaltLen, ikm, ikmLen, prk)) {
+        PltSecureZeroMemory(prk, sizeof(prk));
+        return false;
+    }
+
+    // RFC 5869 Section 2.3: Expand
+    size_t blockBufLen = SDS_SHA384_DIGEST_LEN + infoLen + 1;
+    unsigned char* blockBuf = (unsigned char*)malloc(blockBufLen);
+    if (blockBuf == NULL) {
+        PltSecureZeroMemory(prk, sizeof(prk));
+        return false;
+    }
+
+    unsigned char tPrev[SDS_SHA384_DIGEST_LEN] = { 0 };
+    size_t tPrevLen = 0;
+    size_t offset = 0;
+    uint8_t counter = 1;
+    bool ok = true;
+
+    while (offset < outLen) {
+        size_t pos = 0;
+        if (tPrevLen > 0) {
+            memcpy(blockBuf + pos, tPrev, tPrevLen);
+            pos += tPrevLen;
+        }
+        if (infoLen > 0) {
+            memcpy(blockBuf + pos, info, infoLen);
+            pos += infoLen;
+        }
+        blockBuf[pos++] = counter++;
+
+        if (!hmacSha384Compute(prk, sizeof(prk), blockBuf, pos, tPrev)) {
+            ok = false;
+            break;
+        }
+        tPrevLen = sizeof(tPrev);
+
+        size_t toCopy = outLen - offset;
+        if (toCopy > sizeof(tPrev)) {
+            toCopy = sizeof(tPrev);
+        }
+        memcpy(outKey + offset, tPrev, toCopy);
+        offset += toCopy;
+    }
+
+    PltSecureZeroMemory(blockBuf, blockBufLen);
+    free(blockBuf);
+    PltSecureZeroMemory(tPrev, sizeof(tPrev));
+    PltSecureZeroMemory(prk, sizeof(prk));
+    if (!ok) {
+        PltSecureZeroMemory(outKey, outLen);
+    }
+    return ok;
+}
+
+typedef struct _PLT_CHANNEL_KEY_CACHE {
+    atomic_flag lock;
+    bool valid;
+    unsigned char masterKey[SDS_CHANNEL_KEY_LEN];
+    unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN];
+    unsigned char keys[5][SDS_CHANNEL_KEY_LEN];
+} PLT_CHANNEL_KEY_CACHE;
+
+static PLT_CHANNEL_KEY_CACHE channelKeyCache = {
+    .lock = ATOMIC_FLAG_INIT,
+    .valid = false,
+};
+
+static const char* const channelKdfLabels[5] = {
+    "sds-stream-control-v2",
+    "sds-stream-video-v2",
+    "sds-stream-audio-v2",
+    "sds-stream-mic-v2",
+    "sds-stream-rtsp-v2",
+};
+
+static inline void lockChannelKeyCache(void) {
+    while (atomic_flag_test_and_set_explicit(&channelKeyCache.lock, memory_order_acquire)) {
+    }
+}
+
+static inline void unlockChannelKeyCache(void) {
+    atomic_flag_clear_explicit(&channelKeyCache.lock, memory_order_release);
+}
+
+static bool deriveChannelKeysLocked(const unsigned char* masterKey, int masterKeyLen,
+                                    const unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN]) {
+    if (masterKey == NULL || masterKeyLen != SDS_CHANNEL_KEY_LEN || salt == NULL) {
+        return false;
+    }
+    unsigned char derived[5][SDS_CHANNEL_KEY_LEN];
+    for (int i = 0; i < 5; i++) {
+        const char* label = channelKdfLabels[i];
+        if (!PltHkdfSha384(masterKey, (size_t)masterKeyLen,
+                           salt, SDS_CHANNEL_KDF_SALT_LEN,
+                           (const unsigned char*)label, strlen(label),
+                           derived[i], SDS_CHANNEL_KEY_LEN)) {
+            PltSecureZeroMemory(derived, sizeof(derived));
+            return false;
+        }
+    }
+    memcpy(channelKeyCache.masterKey, masterKey, SDS_CHANNEL_KEY_LEN);
+    memcpy(channelKeyCache.salt, salt, SDS_CHANNEL_KDF_SALT_LEN);
+    memcpy(channelKeyCache.keys, derived, sizeof(derived));
+    channelKeyCache.valid = true;
+    PltSecureZeroMemory(derived, sizeof(derived));
+    return true;
+}
+
+bool PltInitChannelKeyCache(const unsigned char* masterKey, int masterKeyLen,
+                            const unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN]) {
+    lockChannelKeyCache();
+    bool ok = deriveChannelKeysLocked(masterKey, masterKeyLen, salt);
+    if (!ok) {
+        channelKeyCache.valid = false;
+        PltSecureZeroMemory(channelKeyCache.masterKey, sizeof(channelKeyCache.masterKey));
+        PltSecureZeroMemory(channelKeyCache.salt, sizeof(channelKeyCache.salt));
+        PltSecureZeroMemory(channelKeyCache.keys, sizeof(channelKeyCache.keys));
+    }
+    unlockChannelKeyCache();
+    return ok;
+}
+
+void PltClearChannelKeyCache(void) {
+    lockChannelKeyCache();
+    channelKeyCache.valid = false;
+    PltSecureZeroMemory(channelKeyCache.masterKey, sizeof(channelKeyCache.masterKey));
+    PltSecureZeroMemory(channelKeyCache.salt, sizeof(channelKeyCache.salt));
+    PltSecureZeroMemory(channelKeyCache.keys, sizeof(channelKeyCache.keys));
+    unlockChannelKeyCache();
+}
+
+bool PltGetCachedChannelKey(const unsigned char* masterKey, int masterKeyLen,
+                            const unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN],
+                            PLT_CRYPTO_CHANNEL channel,
+                            unsigned char outKey[SDS_CHANNEL_KEY_LEN]) {
+    if (masterKey == NULL || masterKeyLen != SDS_CHANNEL_KEY_LEN || salt == NULL || outKey == NULL) {
+        return false;
+    }
+    if (channel < PLT_CHANNEL_CONTROL || channel > PLT_CHANNEL_RTSP) {
+        return false;
+    }
+
+    lockChannelKeyCache();
+    bool ok = true;
+    if (!channelKeyCache.valid ||
+            memcmp(channelKeyCache.masterKey, masterKey, SDS_CHANNEL_KEY_LEN) != 0 ||
+            memcmp(channelKeyCache.salt, salt, SDS_CHANNEL_KDF_SALT_LEN) != 0) {
+        ok = deriveChannelKeysLocked(masterKey, masterKeyLen, salt);
+    }
+    if (ok) {
+        memcpy(outKey, channelKeyCache.keys[channel - PLT_CHANNEL_CONTROL], SDS_CHANNEL_KEY_LEN);
+    }
+    unlockChannelKeyCache();
+    return ok;
 }

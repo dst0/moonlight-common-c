@@ -79,6 +79,35 @@ void PltBuildGcmAad(uint8_t direction, uint8_t channel, uint8_t hdrType,
                     uint64_t seq, uint32_t wireLen,
                     uint8_t outAad[SDS_GCM_AAD_LEN]);
 
+typedef enum _PLT_CRYPTO_CHANNEL {
+    PLT_CHANNEL_ACTIVE = 0,
+    PLT_CHANNEL_CONTROL = 1,
+    PLT_CHANNEL_VIDEO = 2,
+    PLT_CHANNEL_AUDIO = 3,
+    PLT_CHANNEL_MIC = 4,
+    PLT_CHANNEL_RTSP = 5
+} PLT_CRYPTO_CHANNEL;
+
+#define SDS_CHANNEL_KDF_SALT_LEN 4
+#define SDS_CHANNEL_KEY_LEN 32
+
+void PltSecureZeroMemory(void* ptr, size_t len);
+
+bool PltHkdfSha384(const unsigned char* ikm, size_t ikmLen,
+                   const unsigned char* salt, size_t saltLen,
+                   const unsigned char* info, size_t infoLen,
+                   unsigned char* outKey, size_t outLen);
+
+bool PltInitChannelKeyCache(const unsigned char* masterKey, int masterKeyLen,
+                            const unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN]);
+
+void PltClearChannelKeyCache(void);
+
+bool PltGetCachedChannelKey(const unsigned char* masterKey, int masterKeyLen,
+                            const unsigned char salt[SDS_CHANNEL_KDF_SALT_LEN],
+                            PLT_CRYPTO_CHANNEL channel,
+                            unsigned char outKey[SDS_CHANNEL_KEY_LEN]);
+
 bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char replayWindowIndex,
                        unsigned int sequenceNumber,

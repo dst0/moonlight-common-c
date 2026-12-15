@@ -13,7 +13,10 @@ struct sockaddr_storage RemoteAddr;
 struct sockaddr_storage LocalAddr;
 SOCKADDR_LEN AddrLen;
 int AppVersionQuad[4];
-STREAM_CONFIGURATION StreamConfig;
+STREAM_CONFIGURATION StreamConfig = {
+    .requireCnsa2 = true,
+    .enableGcmAad = true,
+};
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 DECODER_RENDERER_CALLBACKS VideoCallbacks;
 AUDIO_RENDERER_CALLBACKS AudioCallbacks;
@@ -64,14 +67,6 @@ const char* LiGetStageName(int stage) {
 void LiInterruptConnection(void) {
     // Signal anyone waiting on the global interrupted flag
     ConnectionInterrupted = true;
-}
-
-static void secureZeroMemory(void* ptr, size_t len)
-{
-    volatile unsigned char* p = (volatile unsigned char*)ptr;
-    while (len--) {
-        *p++ = 0;
-    }
 }
 
 // Stop the connection by undoing the step at the current stage and those before it
@@ -155,12 +150,14 @@ void LiStopConnection(void) {
         RemoteAddrString = NULL;
     }
 
-    secureZeroMemory(StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey));
-    secureZeroMemory(StreamConfig.remoteInputAesKey256, sizeof(StreamConfig.remoteInputAesKey256));
+    PltSecureZeroMemory(StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey));
+    PltSecureZeroMemory(StreamConfig.remoteInputAesKey256, sizeof(StreamConfig.remoteInputAesKey256));
     StreamConfig.remoteInputAesKeyLength = 0;
-    StreamConfig.requireCnsa2 = false;
-    StreamConfig.enableGcmAad = false;
-    secureZeroMemory(StreamConfig.remoteInputAesIv, sizeof(StreamConfig.remoteInputAesIv));
+    StreamConfig.requireCnsa2 = true;
+    StreamConfig.enableGcmAad = true;
+    StreamConfig.enableChannelKdf = false;
+    PltSecureZeroMemory(StreamConfig.remoteInputAesIv, sizeof(StreamConfig.remoteInputAesIv));
+    PltClearChannelKeyCache();
 }
 
 static void terminationCallbackThreadFunc(void* context)
@@ -284,7 +281,18 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
 
     memset(&LocalAddr, 0, sizeof(LocalAddr));
     resetNegotiatedRtspState();
+    PltClearChannelKeyCache();
     memcpy(&StreamConfig, streamConfig, sizeof(StreamConfig));
+    if (StreamConfig.enableChannelKdf) {
+        if (StreamConfig.remoteInputAesKeyLength != SDS_CHANNEL_KEY_LEN ||
+                !PltInitChannelKeyCache(StreamConfig.remoteInputAesKey256,
+                                        StreamConfig.remoteInputAesKeyLength,
+                                        (const unsigned char*)StreamConfig.remoteInputAesIv)) {
+            Limelog("Invalid or un-derivable channel KDF session key configuration\n");
+            err = -1;
+            goto Cleanup;
+        }
+    }
     RemoteAddrString = strdup(serverInfo->address);
 
     initializeMicStream();

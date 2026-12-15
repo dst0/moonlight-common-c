@@ -185,12 +185,14 @@ int LiSendMicrophoneOpusData(const unsigned char* opusData, int opusLength) {
         uint32_t timestamp = sdsMicNextTimestamp(micLastTimestamp, firstFrame, now - micLastSendMs);
 
         int keyLen = 0;
-        const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+        unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+        const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_MIC, keyScratch, &keyLen);
         ret = (activeKey != NULL)
             ? sdsMicEncryptPacketEx(micCryptoCtx, activeKey, keyLen,
                                     micNextSequence, timestamp, opusData, opusLength,
                                     datagram, sizeof(datagram))
             : -1;
+        PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
         if (ret > 0) {
             if (micNextSequence == UINT32_MAX) {
                 micSequenceExhausted = true;

@@ -78,6 +78,42 @@ static inline const unsigned char* pltResolveActiveAesKey(const STREAM_CONFIGURA
 
 #define pltGetActiveAesKey(outKeyLength) pltResolveActiveAesKey(&StreamConfig, (outKeyLength))
 
+static inline const unsigned char* pltResolveChannelAesKey(const STREAM_CONFIGURATION* cfg,
+                                                           PLT_CRYPTO_CHANNEL channel,
+                                                           unsigned char outDerived[SDS_CHANNEL_KEY_LEN],
+                                                           int* outKeyLength) {
+    int baseLen = 0;
+    const unsigned char* baseKey = pltResolveActiveAesKey(cfg, &baseLen);
+    if (baseKey == NULL) {
+        if (outKeyLength != NULL) {
+            *outKeyLength = 0;
+        }
+        return NULL;
+    }
+    if (!cfg->enableChannelKdf || channel == PLT_CHANNEL_ACTIVE) {
+        if (outKeyLength != NULL) {
+            *outKeyLength = baseLen;
+        }
+        return baseKey;
+    }
+    if (baseLen != SDS_CHANNEL_KEY_LEN || outDerived == NULL ||
+            !PltGetCachedChannelKey(baseKey, baseLen,
+                                    (const unsigned char*)cfg->remoteInputAesIv,
+                                    channel, outDerived)) {
+        if (outKeyLength != NULL) {
+            *outKeyLength = 0;
+        }
+        return NULL;
+    }
+    if (outKeyLength != NULL) {
+        *outKeyLength = SDS_CHANNEL_KEY_LEN;
+    }
+    return outDerived;
+}
+
+#define pltGetChannelAesKey(channel, scratch, outKeyLength) \
+    pltResolveChannelAesKey(&StreamConfig, (channel), (scratch), (outKeyLength))
+
 // ENet channel ID values
 #define CTRL_CHANNEL_GENERIC      0x00
 #define CTRL_CHANNEL_URGENT       0x01 // IDR, LTR ACK and RFI
@@ -199,6 +235,20 @@ bool ctlUnsealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
                                      uint16_t* outPacketType,
                                      unsigned char* outPayload, int* outPayloadLen,
                                      uint32_t* outSeq);
+bool ctlSealEncryptedJumboControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                        const unsigned char* key, int keyLen,
+                                        bool useV2Iv, bool useGcmAad,
+                                        uint32_t seq, uint16_t packetType,
+                                        const unsigned char* payload, unsigned int payloadLen,
+                                        unsigned char* outPacket, int* outPacketLen);
+bool ctlUnsealEncryptedJumboControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                          const unsigned char* key, int keyLen,
+                                          bool useV2Iv, bool useGcmAad,
+                                          bool* hasMaxSeq, uint32_t* maxSeq,
+                                          const unsigned char* inPacket, int inPacketLen,
+                                          uint16_t* outPacketType,
+                                          unsigned char* outPayload, int* outPayloadLen,
+                                          uint32_t* outSeq);
 
 int initializeInputStream(void);
 void destroyInputStream(void);

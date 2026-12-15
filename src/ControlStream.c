@@ -3,6 +3,7 @@
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
+#include <limits.h>
 
 #ifndef MIN
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
@@ -41,6 +42,8 @@ typedef struct _NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO {
     // encrypted NVCTL_ENET_PACKET_HEADER_V1 and payload data follow
 } NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO, *PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO;
 #pragma pack(pop)
+
+#define MAX_JUMBO_CONTROL_PAYLOAD_LEN ((unsigned int)(ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE - sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO) - AES_GCM_TAG_LENGTH - sizeof(NVCTL_ENET_PACKET_HEADER_V1)))
 
 
 typedef struct _QUEUED_REFERENCE_FRAME_CONTROL {
@@ -320,6 +323,12 @@ static bool supportsIdrFrameRequest;
 
 // Initializes the control stream
 int initializeControlStream(void) {
+    encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
+    if (StreamConfig.requireCnsa2 && !encryptedControlStream) {
+        Limelog("Refusing unencrypted control stream when CNSA 2.0 is required\n");
+        return -1;
+    }
+
     stopping = false;
     PltCreateEvent(&idrFrameRequiredEvent);
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
@@ -327,8 +336,6 @@ int initializeControlStream(void) {
     LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 30);
     PltCreateMutex(&enetMutex);
     PltCreateMutex(&hdrMutex);
-
-    encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
 
     if (AppVersionQuad[0] == 3) {
         packetTypes = (short*)packetTypesGen3;
@@ -706,9 +713,17 @@ static bool unsealControlWithCtx(PPLT_CRYPTO_CONTEXT ctx,
 }
 
 static bool encryptControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, PNVCTL_ENET_PACKET_HEADER_V2 packet) {
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    bool useAad = (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0;
+    if (StreamConfig.requireCnsa2 && (!useV2 || !useAad)) {
+        return false;
+    }
+
     int keyLen = 0;
-    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
+    unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+    const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_CONTROL, keyScratch, &keyLen);
     if (activeKey == NULL) {
+        PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
         return false;
     }
 
@@ -723,19 +738,23 @@ static bool encryptControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, PNVC
     packet->type = LE16(packet->type);
     packet->payloadLength = LE16(packet->payloadLength);
 
-    return sealControlWithCtx(encryptionCtx, activeKey, keyLen,
-                              (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
-                              (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
-                              (uint8_t)'C', 1, seqNative, lenNative,
-                              (unsigned char*)(encPacket + 1),
-                              (const unsigned char*)packet, encryptedSize,
-                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH);
+    bool ok = sealControlWithCtx(encryptionCtx, activeKey, keyLen,
+                                 useV2, useAad,
+                                 (uint8_t)'C', 1, seqNative, lenNative,
+                                 (unsigned char*)(encPacket + 1),
+                                 (const unsigned char*)packet, encryptedSize,
+                                 ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH);
+    PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+    return ok;
 }
 
-static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket, PNVCTL_ENET_PACKET_HEADER_V1 packet, unsigned int payloadLength) {
-    int keyLen = 0;
-    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-    if (activeKey == NULL) {
+static bool sealJumboControlPacketInPlace(PPLT_CRYPTO_CONTEXT ctx,
+                                          const unsigned char* key, int keyLen,
+                                          bool useV2Iv, bool useGcmAad,
+                                          PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket,
+                                          PNVCTL_ENET_PACKET_HEADER_V1 packet,
+                                          unsigned int payloadLength) {
+    if (payloadLength > MAX_JUMBO_CONTROL_PAYLOAD_LEN) {
         return false;
     }
 
@@ -749,13 +768,95 @@ static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encP
 
     packet->type = LE16(packet->type);
 
-    return sealControlWithCtx(encryptionCtx, activeKey, keyLen,
-                              (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0,
-                              (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
+    return sealControlWithCtx(ctx, key, keyLen,
+                              useV2Iv, useGcmAad,
                               (uint8_t)'C', 2, seqNative, lenNative,
                               (unsigned char*)(encPacket + 1),
                               (const unsigned char*)packet, encryptedSize,
                               ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH);
+}
+
+static bool encryptJumboControlMessage(PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket, PNVCTL_ENET_PACKET_HEADER_V1 packet, unsigned int payloadLength) {
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    bool useAad = (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0;
+    if (StreamConfig.requireCnsa2 && (!useV2 || !useAad)) {
+        return false;
+    }
+
+    int keyLen = 0;
+    unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+    const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_CONTROL, keyScratch, &keyLen);
+    if (activeKey == NULL) {
+        PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+        return false;
+    }
+
+    bool ok = sealJumboControlPacketInPlace(encryptionCtx, activeKey, keyLen,
+                                            useV2, useAad,
+                                            encPacket, packet, payloadLength);
+    PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+    return ok;
+}
+
+static bool unsealJumboControlPacketRaw(PPLT_CRYPTO_CONTEXT ctx,
+                                        const unsigned char* key, int keyLen,
+                                        bool useV2Iv, bool useGcmAad,
+                                        uint8_t direction,
+                                        bool* hasMaxSeq, uint32_t* maxSeq,
+                                        uint32_t wireSeq, uint32_t wireLen,
+                                        unsigned char* tagIn,
+                                        const unsigned char* cipherIn,
+                                        int encPacketLength,
+                                        int* outPlaintextLength,
+                                        unsigned char** outBuf) {
+    *outBuf = NULL;
+    if (encPacketLength < (int)(sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V1)) ||
+            encPacketLength > (int)ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE) {
+        return false;
+    }
+
+    uint64_t expectedEncLength = (uint64_t)wireLen + sizeof(uint16_t) + sizeof(uint32_t);
+    if (expectedEncLength != (uint64_t)(unsigned int)encPacketLength) {
+        Limelog("Length mismatch on jumbo control packet (expected %llu, got %d)\n",
+                (unsigned long long)expectedEncLength, encPacketLength);
+        return false;
+    }
+
+    if (wireLen < sizeof(uint32_t) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V1)) {
+        Limelog("Received runt jumbo packet (%u). Unable to decrypt.\n", wireLen);
+        return false;
+    }
+
+    uint32_t ptLenU32 = wireLen - (uint32_t)sizeof(uint32_t) - AES_GCM_TAG_LENGTH;
+    if (ptLenU32 < sizeof(NVCTL_ENET_PACKET_HEADER_V1) ||
+            ptLenU32 > sizeof(NVCTL_ENET_PACKET_HEADER_V1) + MAX_JUMBO_CONTROL_PAYLOAD_LEN) {
+        return false;
+    }
+
+    int plaintextLength = (int)ptLenU32;
+    unsigned char* pt = (unsigned char*)malloc((size_t)plaintextLength);
+    if (pt == NULL) {
+        return false;
+    }
+
+    int cipherFlags = useV2Iv ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
+    if (key == NULL ||
+            !unsealControlWithCtx(ctx, key, keyLen,
+                                  useV2Iv, useGcmAad,
+                                  cipherFlags, direction, 2,
+                                  hasMaxSeq, maxSeq,
+                                  wireSeq, wireLen,
+                                  tagIn, cipherIn, plaintextLength,
+                                  pt, &plaintextLength) ||
+            plaintextLength < (int)sizeof(NVCTL_ENET_PACKET_HEADER_V1)) {
+        PltSecureZeroMemory(pt, (size_t)ptLenU32);
+        free(pt);
+        return false;
+    }
+
+    *outPlaintextLength = plaintextLength;
+    *outBuf = pt;
+    return true;
 }
 
 // Caller must free() *packet on success!!!
@@ -780,6 +881,12 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
         return false;
     }
 
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    bool useAad = (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0;
+    if (StreamConfig.requireCnsa2 && (!useV2 || !useAad)) {
+        return false;
+    }
+
     int plaintextLength = encPacket->length - sizeof(encPacket->seq) - AES_GCM_TAG_LENGTH;
     *packet = malloc(plaintextLength);
     if (*packet == NULL) {
@@ -787,18 +894,20 @@ static bool decryptControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_PACKET
     }
 
     int keyLen = 0;
-    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+    const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_CONTROL, keyScratch, &keyLen);
     int cipherFlags = useV2 ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
-    if (activeKey == NULL ||
-        !unsealControlWithCtx(decryptionCtx, activeKey, keyLen,
-                              useV2, (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
-                              cipherFlags, (uint8_t)'H', 1,
-                              &hasIncomingControlSeq, &maxIncomingControlSeq,
-                              encPacket->seq, encPacket->length,
-                              (unsigned char*)(encPacket + 1),
-                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength,
-                              (unsigned char*)*packet, &plaintextLength)) {
+    bool ok = (activeKey != NULL &&
+        unsealControlWithCtx(decryptionCtx, activeKey, keyLen,
+                             useV2, useAad,
+                             cipherFlags, (uint8_t)'H', 1,
+                             &hasIncomingControlSeq, &maxIncomingControlSeq,
+                             encPacket->seq, encPacket->length,
+                             (unsigned char*)(encPacket + 1),
+                             ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength,
+                             (unsigned char*)*packet, &plaintextLength));
+    PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+    if (!ok || plaintextLength < (int)sizeof(NVCTL_ENET_PACKET_HEADER_V2)) {
         free(*packet);
         *packet = NULL;
         return false;
@@ -820,46 +929,34 @@ static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_P
     // It must be an encrypted jumbo packet to begin with
     LC_ASSERT(encPacket->encryptedHeaderType == 0x0002);
 
-    // Make sure the host isn't lying to us about the packet length
-    size_t expectedEncLength = (size_t)encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
-    LC_ASSERT((size_t)encPacketLength == expectedEncLength);
-    if ((size_t)encPacketLength != expectedEncLength) {
-        Limelog("Length mismatch on jumbo control packet (expected %zu, got %d)\n", expectedEncLength, encPacketLength);
-        return false;
-    }
-
-    // Check length first so we don't underflow
-    if (encPacket->length < sizeof(encPacket->seq) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V1)) {
-        Limelog("Received runt jumbo packet (%u). Unable to decrypt.\n", encPacket->length);
-        return false;
-    }
-
-    int plaintextLength = (int)(encPacket->length - sizeof(encPacket->seq) - AES_GCM_TAG_LENGTH);
-    *packet = malloc(plaintextLength);
-    if (*packet == NULL) {
+    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
+    bool useAad = (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0;
+    if (StreamConfig.requireCnsa2 && (!useV2 || !useAad)) {
         return false;
     }
 
     int keyLen = 0;
-    const unsigned char* activeKey = pltGetActiveAesKey(&keyLen);
-    bool useV2 = (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0;
-    int cipherFlags = useV2 ? 0 : CIPHER_FLAG_NO_REPLAY_CHECK;
-    if (activeKey == NULL ||
-        !unsealControlWithCtx(decryptionCtx, activeKey, keyLen,
-                              useV2, (EncryptionFeaturesEnabled & SS_ENC_GCM_AAD) != 0,
-                              cipherFlags, (uint8_t)'H', 2,
-                              &hasIncomingControlSeq, &maxIncomingControlSeq,
-                              encPacket->seq, encPacket->length,
-                              (unsigned char*)(encPacket + 1),
-                              ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength,
-                              (unsigned char*)*packet, &plaintextLength)) {
-        free(*packet);
-        *packet = NULL;
+    unsigned char keyScratch[SDS_CHANNEL_KEY_LEN];
+    const unsigned char* activeKey = pltGetChannelAesKey(PLT_CHANNEL_CONTROL, keyScratch, &keyLen);
+    int plaintextLength = 0;
+    unsigned char* pt = NULL;
+    bool ok = unsealJumboControlPacketRaw(decryptionCtx, activeKey, keyLen,
+                                          useV2, useAad,
+                                          (uint8_t)'H',
+                                          &hasIncomingControlSeq, &maxIncomingControlSeq,
+                                          encPacket->seq, encPacket->length,
+                                          (unsigned char*)(encPacket + 1),
+                                          ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH,
+                                          encPacketLength,
+                                          &plaintextLength, &pt);
+    PltSecureZeroMemory(keyScratch, sizeof(keyScratch));
+    if (!ok) {
         return false;
     }
 
     // Jumbo packets contain NVCTL_ENET_PACKET_HEADER_V1 and payload directly,
     // so no conversion is necessary.
+    *packet = (PNVCTL_ENET_PACKET_HEADER_V1)pt;
     *packetLength = plaintextLength;
 
     return true;
@@ -978,6 +1075,101 @@ bool ctlUnsealEncryptedControlPacket(PPLT_CRYPTO_CONTEXT ctx,
     return true;
 }
 
+bool ctlSealEncryptedJumboControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                        const unsigned char* key, int keyLen,
+                                        bool useV2Iv, bool useGcmAad,
+                                        uint32_t seq, uint16_t packetType,
+                                        const unsigned char* payload, unsigned int payloadLen,
+                                        unsigned char* outPacket, int* outPacketLen) {
+    if (outPacket == NULL || outPacketLen == NULL || (payloadLen > 0 && payload == NULL)) {
+        return false;
+    }
+    if (payloadLen > MAX_JUMBO_CONTROL_PAYLOAD_LEN) {
+        return false;
+    }
+    size_t wireLen = sizeof(uint32_t) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V1) + (size_t)payloadLen;
+    size_t totalLen = sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V1) + (size_t)payloadLen;
+    if (totalLen > (size_t)INT_MAX || *outPacketLen < (int)totalLen) {
+        return false;
+    }
+
+    PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket = (PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO)outPacket;
+    encPacket->encryptedHeaderType = 0x0002;
+    encPacket->length = (uint32_t)wireLen;
+    encPacket->seq = seq;
+
+    PNVCTL_ENET_PACKET_HEADER_V1 packet = (PNVCTL_ENET_PACKET_HEADER_V1)(outPacket + sizeof(*encPacket) + AES_GCM_TAG_LENGTH);
+    packet->type = packetType;
+    if (payloadLen > 0) {
+        memcpy(&packet[1], payload, payloadLen);
+    }
+
+    if (!sealJumboControlPacketInPlace(ctx, key, keyLen, useV2Iv, useGcmAad,
+                                       encPacket, packet, payloadLen)) {
+        return false;
+    }
+
+    *outPacketLen = (int)totalLen;
+    return true;
+}
+
+bool ctlUnsealEncryptedJumboControlPacket(PPLT_CRYPTO_CONTEXT ctx,
+                                          const unsigned char* key, int keyLen,
+                                          bool useV2Iv, bool useGcmAad,
+                                          bool* hasMaxSeq, uint32_t* maxSeq,
+                                          const unsigned char* inPacket, int inPacketLen,
+                                          uint16_t* outPacketType,
+                                          unsigned char* outPayload, int* outPayloadLen,
+                                          uint32_t* outSeq) {
+    if (inPacket == NULL || inPacketLen < (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO) ||
+            outPacketType == NULL || outPayload == NULL || outPayloadLen == NULL) {
+        return false;
+    }
+
+    NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO hdr;
+    memcpy(&hdr, inPacket, sizeof(hdr));
+    uint16_t hdrType = LE16(hdr.encryptedHeaderType);
+    uint32_t wireLen = LE32(hdr.length);
+    uint32_t seq = LE32(hdr.seq);
+    if (hdrType != 0x0002) {
+        return false;
+    }
+
+    int ptLen = 0;
+    unsigned char* ptBuf = NULL;
+    if (!unsealJumboControlPacketRaw(ctx, key, keyLen, useV2Iv, useGcmAad,
+                                     (uint8_t)'C',
+                                     hasMaxSeq, maxSeq,
+                                     seq, wireLen,
+                                     (unsigned char*)(inPacket + sizeof(hdr)),
+                                     inPacket + sizeof(hdr) + AES_GCM_TAG_LENGTH,
+                                     inPacketLen,
+                                     &ptLen, &ptBuf)) {
+        return false;
+    }
+
+    NVCTL_ENET_PACKET_HEADER_V1 v1;
+    memcpy(&v1, ptBuf, sizeof(v1));
+    uint16_t ptype = LE16(v1.type);
+    int payloadLen = ptLen - (int)sizeof(v1);
+    if (payloadLen < 0 || *outPayloadLen < payloadLen) {
+        PltSecureZeroMemory(ptBuf, (size_t)ptLen);
+        free(ptBuf);
+        return false;
+    }
+    if (payloadLen > 0) {
+        memcpy(outPayload, ptBuf + sizeof(v1), (size_t)payloadLen);
+    }
+    PltSecureZeroMemory(ptBuf, (size_t)ptLen);
+    free(ptBuf);
+    *outPacketType = ptype;
+    *outPayloadLen = payloadLen;
+    if (outSeq != NULL) {
+        *outSeq = seq;
+    }
+    return true;
+}
+
 static void enetPacketFreeCb(ENetPacket* packet) {
     if (packet->userData) {
         // userData contains a bool that we will set when freed
@@ -1016,8 +1208,18 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
         flags = ENET_PACKET_FLAG_RELIABLE;
     }
 
-    if (encryptedControlStream) {
-        if (sizeof(uint32_t) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V2) + paylen <= 0xFFFF) {
+    bool mustEncrypt = encryptedControlStream || StreamConfig.requireCnsa2;
+    if (StreamConfig.requireCnsa2 &&
+            (!encryptedControlStream || !(EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2))) {
+        Limelog("Refusing control send without encrypted control stream while CNSA 2.0 is required\n");
+        return false;
+    }
+    if (paylen > 0 && payload == NULL) {
+        return false;
+    }
+
+    if (mustEncrypt) {
+        if (paylen <= (unsigned int)(0xFFFFu - (sizeof(uint32_t) + AES_GCM_TAG_LENGTH + sizeof(NVCTL_ENET_PACKET_HEADER_V2)))) {
             PNVCTL_ENCRYPTED_PACKET_HEADER encPacket;
             PNVCTL_ENET_PACKET_HEADER_V2 packet;
 
@@ -1059,6 +1261,11 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
         else if (IS_SUNSHINE() && (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2)) {
             PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encPacket;
             PNVCTL_ENET_PACKET_HEADER_V1 packet;
+
+            if (paylen > MAX_JUMBO_CONTROL_PAYLOAD_LEN) {
+                Limelog("Refusing oversized jumbo control payload: %u bytes\n", paylen);
+                return false;
+            }
 
             enetPacket = enet_packet_create(NULL,
                                             sizeof(*encPacket) + AES_GCM_TAG_LENGTH + sizeof(*packet) + paylen,
@@ -1610,7 +1817,7 @@ static void controlReceiveThreadFunc(void* context) {
             ctlHdr = (PNVCTL_ENET_PACKET_HEADER_V1)event.packet->data;
             ctlHdr->type = LE16(ctlHdr->type);
 
-            if (encryptedControlStream) {
+            if (encryptedControlStream || StreamConfig.requireCnsa2) {
                 // V2 headers can be interpreted as V1 headers for the purpose of examining type,
                 // so this check is safe.
                 if (ctlHdr->type == 0x0001) {
