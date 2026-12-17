@@ -1212,7 +1212,7 @@ static void testJumboControlPacketRoundTripTamperReplayAndBounds(void) {
 
     int pkt1Len = (int)(payloadLen + 128);
     int pkt40Len = (int)(payloadLen + 128);
-    int pkt38Len = (int)(payloadLen + 128);
+    int pkt38Len = 255;
     int pkt550Len = (int)(payloadLen + 128);
 
     CHECK(ctlSealEncryptedJumboControlPacket(enc, key256, sizeof(key256), true, true, 1, 0x0305, payload, payloadLen, pkt1, &pkt1Len));
@@ -1230,19 +1230,23 @@ static void testJumboControlPacketRoundTripTamperReplayAndBounds(void) {
     CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, false, &hasMaxSeq, &maxSeq, pkt1, pkt1Len, &outType, outPay, &outPayLen, &outSeq));
     CHECK(!hasMaxSeq);
 
-    // Wrong outer header type (0x0001 instead of 0x0002) rejected
     unsigned char badHdr[256];
-    memcpy(badHdr, pkt38, (size_t)pkt38Len);
-    badHdr[0] = 0x01;
-    outPayLen = (int)(payloadLen + 128);
-    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, badHdr, pkt38Len, &outType, outPay, &outPayLen, &outSeq));
-
-    // Trailing byte / length mismatch rejected
     unsigned char overlong[256];
-    memcpy(overlong, pkt38, (size_t)pkt38Len);
-    overlong[pkt38Len] = 0x5A;
-    outPayLen = (int)(payloadLen + 128);
-    CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, overlong, pkt38Len + 1, &outType, outPay, &outPayLen, &outSeq));
+    CHECK(pkt38Len > 0 && (size_t)pkt38Len < sizeof(badHdr));
+    if (pkt38Len > 0 && (size_t)pkt38Len < sizeof(badHdr)) {
+        const size_t pkt38CopyLen = (size_t)pkt38Len;
+        // Wrong outer header type (0x0001 instead of 0x0002) rejected
+        memcpy(badHdr, pkt38, pkt38CopyLen);
+        badHdr[0] = 0x01;
+        outPayLen = (int)(payloadLen + 128);
+        CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, badHdr, (int)pkt38CopyLen, &outType, outPay, &outPayLen, &outSeq));
+
+        // Trailing byte / length mismatch rejected
+        memcpy(overlong, pkt38, pkt38CopyLen);
+        overlong[pkt38CopyLen] = 0x5A;
+        outPayLen = (int)(payloadLen + 128);
+        CHECK(!ctlUnsealEncryptedJumboControlPacket(dec, key256, sizeof(key256), true, true, &hasMaxSeq, &maxSeq, overlong, (int)(pkt38CopyLen + 1), &outType, outPay, &outPayLen, &outSeq));
+    }
 
     // Tampered ciphertext rejected
     pkt1[pkt1Len - 1] ^= 0x01;
