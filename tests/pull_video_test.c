@@ -101,6 +101,7 @@ static void expectFrame(uint32_t frameNumber, int frameType) {
 
 int main(void) {
     PltTicksInit();
+    StreamConfig.packetSize = 1024;
     initializeVideoDepacketizer(1024);
     RtpvInitializeQueue(&rtpQueue);
     LiSetPullVideoDecoderReady(false);
@@ -137,6 +138,7 @@ int main(void) {
     stopVideoDepacketizer();
     destroyVideoDepacketizer();
 
+    StreamConfig.packetSize = 1024;
     initializeVideoDepacketizer(1024);
     RtpvInitializeQueue(&rtpQueue);
     feedFrame(1, true, false);

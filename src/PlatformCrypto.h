@@ -127,4 +127,4 @@ bool PltDecryptMessageAead(PPLT_CRYPTO_CONTEXT ctx, int flags,
                            const unsigned char* inputData, int inputDataLength,
                            unsigned char* outputData, int* outputDataLength);
 
-void PltGenerateRandomData(unsigned char* data, int length);
+bool PltGenerateRandomData(unsigned char* data, int length);

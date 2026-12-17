@@ -3,6 +3,7 @@
 #include "SdsMic.h"
 
 #include <errno.h>
+#include <limits.h>
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
@@ -301,7 +302,14 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
     }
 
     if (parseRtspMessage(response, decryptedMessage, decryptedMessageLen) == RTSP_ERROR_SUCCESS) {
-        success = true;
+        if (response->type == TYPE_RESPONSE) {
+            success = true;
+        }
+        else {
+            Limelog("Rejecting non-response RTSP message\n");
+            freeMessage(response);
+            success = false;
+        }
     }
     else {
         Limelog("Failed to parse RTSP response\n");
@@ -1006,39 +1014,51 @@ static bool parseUrlAddrFromRtspUrlString(const char* rtspUrlString, char* desti
 // a=x-nv-bwe.bwuSafeZoneLowLimit:70\r\n
 bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
 
     // Read the integer up to the newline at the end of the SDP attribute
-    *val = strtoul(valst + 1, NULL, 0);
+    char* endPtr;
+    errno = 0;
+    unsigned long long parsedVal = strtoull(valst + 1, &endPtr, 0);
+    if (endPtr == valst + 1 || errno == ERANGE || parsedVal > UINT32_MAX) {
+        return false;
+    }
 
+    *val = (uint32_t)parsedVal;
     return true;
 }
 
 bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
 
     // Read the integer up to the newline at the end of the SDP attribute
-    *val = strtol(valst + 1, NULL, 0);
+    char* endPtr;
+    errno = 0;
+    long long parsedVal = strtoll(valst + 1, &endPtr, 0);
+    if (endPtr == valst + 1 || errno == ERANGE || parsedVal < INT_MIN || parsedVal > INT_MAX) {
+        return false;
+    }
 
+    *val = (int)parsedVal;
     return true;
 }
 
