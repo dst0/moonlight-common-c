@@ -1710,7 +1710,9 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
 
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
+            PltLockMutex(&batchedInputMutex);
             currentGamepadSensorState[controllerNumber][motionType - 1].dirty = false;
+            PltUnlockMutex(&batchedInputMutex);
             return -1;
         }
 
@@ -1732,7 +1734,9 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
             freePacketHolder(holder);
 
             // We weren't able to insert the entry, so let the next call try again
+            PltLockMutex(&batchedInputMutex);
             currentGamepadSensorState[controllerNumber][motionType - 1].dirty = false;
+            PltUnlockMutex(&batchedInputMutex);
         }
     }
     else {
