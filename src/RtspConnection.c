@@ -301,7 +301,14 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
     }
 
     if (parseRtspMessage(response, decryptedMessage, decryptedMessageLen) == RTSP_ERROR_SUCCESS) {
-        success = true;
+        if (response->type == TYPE_RESPONSE) {
+            success = true;
+        }
+        else {
+            Limelog("Rejecting non-response RTSP message\n");
+            freeMessage(response);
+            success = false;
+        }
     }
     else {
         Limelog("Failed to parse RTSP response\n");
