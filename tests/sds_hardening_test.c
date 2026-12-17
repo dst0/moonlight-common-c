@@ -1455,6 +1455,27 @@ static void testStringifyPortFlagsBounds(void) {
     memset(buf, 'x', sizeof(buf));
     LiStringifyPortFlags(0, ", ", buf, (int)sizeof(buf));
     CHECK(buf[0] == 0);
+
+    // Unknown flag bits are ignored without asserting or emitting "UDP 0" / "TCP 0"
+    memset(buf, 'x', sizeof(buf));
+    LiStringifyPortFlags(0x80000000u | (1u << 15) | (1u << 3), ", ", buf, (int)sizeof(buf));
+    CHECK(buf[0] == 0);
+    CHECK(strstr(buf, "UDP 0") == NULL);
+    CHECK(strstr(buf, "TCP 0") == NULL);
+
+    memset(buf, 'x', sizeof(buf));
+    LiStringifyPortFlags(ML_PORT_FLAG_TCP_47984 | 0x80000000u | (1u << 15), ", ", buf, (int)sizeof(buf));
+    CHECK(strcmp(buf, "TCP 47984") == 0);
+    CHECK(strstr(buf, "UDP 0") == NULL);
+}
+
+static void testPltGenerateRandomDataValidation(void) {
+    unsigned char randBuf[16];
+
+    CHECK(!PltGenerateRandomData(NULL, 16));
+    CHECK(!PltGenerateRandomData(randBuf, -1));
+    CHECK(PltGenerateRandomData(randBuf, 0));
+    CHECK(PltGenerateRandomData(randBuf, (int)sizeof(randBuf)));
 }
 
 int main(void) {
@@ -1479,6 +1500,7 @@ int main(void) {
     testJumboControlPacketRoundTripTamperReplayAndBounds();
     testHkdfSha384AndRtspChannelKeyHandshake();
     testStringifyPortFlagsBounds();
+    testPltGenerateRandomDataValidation();
 
     cleanupPlatform();
 

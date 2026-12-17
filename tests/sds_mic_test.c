@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Global normally defined in Connection.c (referenced by Limelog in PlatformCrypto.c)
+CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
+
 static int failures;
 
 #define CHECK(cond) do { \
