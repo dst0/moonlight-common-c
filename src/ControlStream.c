@@ -114,7 +114,7 @@ static PLT_THREAD requestIdrFrameThread;
 static PLT_THREAD controlReceiveThread;
 static PLT_THREAD asyncCallbackThread;
 static uint32_t lastGoodFrame;
-static uint32_t lastSeenFrame;
+static atomic_uint lastSeenFrame;
 static bool stopping;
 static bool disconnectPending;
 static bool encryptedControlStream;
@@ -374,7 +374,7 @@ int initializeControlStream(void) {
     atomic_store_explicit(&lastEnetRttVariance, 0, memory_order_relaxed);
 
     lastGoodFrame = 0;
-    lastSeenFrame = 0;
+    atomic_store_explicit(&lastSeenFrame, 0, memory_order_relaxed);
     disconnectPending = false;
     connectionFrameStatsReset(&intervalFrameStats);
     intervalStartTimeMs = 0;
@@ -513,9 +513,10 @@ void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
 }
 
 void connectionSawFrame(uint32_t frameIndex) {
-    LC_ASSERT_VT(!isBefore32(frameIndex, lastSeenFrame));
+    uint32_t prevLastSeenFrame = atomic_load_explicit(&lastSeenFrame, memory_order_relaxed);
+    LC_ASSERT_VT(!isBefore32(frameIndex, prevLastSeenFrame));
 
-    if (frameIndex == lastSeenFrame) {
+    if (frameIndex == prevLastSeenFrame) {
         return;
     }
 
@@ -523,13 +524,13 @@ void connectionSawFrame(uint32_t frameIndex) {
 
     // Suppress connection status warnings for the first sampling period
     // to allow the network and host to settle.
-    if (lastSeenFrame == 0) {
-        lastSeenFrame = frameIndex;
+    if (prevLastSeenFrame == 0) {
+        atomic_store_explicit(&lastSeenFrame, frameIndex, memory_order_relaxed);
         firstFrameTimeMs = now;
         return;
     }
     else if (now - firstFrameTimeMs < CONN_STATUS_SAMPLE_PERIOD) {
-        lastSeenFrame = frameIndex;
+        atomic_store_explicit(&lastSeenFrame, frameIndex, memory_order_relaxed);
         return;
     }
 
@@ -558,8 +559,8 @@ void connectionSawFrame(uint32_t frameIndex) {
         connectionFrameStatsReset(&intervalFrameStats);
     }
 
-    intervalFrameStats.expectedFrameCount += frameIndex - lastSeenFrame;
-    lastSeenFrame = frameIndex;
+    intervalFrameStats.expectedFrameCount += frameIndex - prevLastSeenFrame;
+    atomic_store_explicit(&lastSeenFrame, frameIndex, memory_order_relaxed);
 }
 
 // Reads an NV control stream packet from the TCP connection
@@ -1948,7 +1949,7 @@ static void controlReceiveThreadFunc(void* context) {
                         terminationErrorCode = ML_ERROR_PROTECTED_CONTENT;
                         break;
                     case 0x80030023: // NVST_DISCONN_SERVER_TERMINATED_CLOSED
-                        if (lastSeenFrame != 0) {
+                        if (atomic_load_explicit(&lastSeenFrame, memory_order_relaxed) != 0) {
                             // Pass error code 0 to notify the client that this was not an error
                             terminationErrorCode = ML_ERROR_GRACEFUL_TERMINATION;
                         }
@@ -1973,7 +1974,7 @@ static void controlReceiveThreadFunc(void* context) {
 
                     // SERVER_TERMINATED_INTENDED
                     if (terminationReason == 0x0100) {
-                        if (lastSeenFrame != 0) {
+                        if (atomic_load_explicit(&lastSeenFrame, memory_order_relaxed) != 0) {
                             // Pass error code 0 to notify the client that this was not an error
                             terminationErrorCode = ML_ERROR_GRACEFUL_TERMINATION;
                         }
@@ -2123,15 +2124,16 @@ static void requestIdrFrame(void) {
     // reference frame invalidation request.
     if (!supportsIdrFrameRequest) {
         int64_t payload[3];
+        uint32_t currentLastSeenFrame = atomic_load_explicit(&lastSeenFrame, memory_order_relaxed);
 
         // Form the payload
-        if (lastSeenFrame < 0x20) {
+        if (currentLastSeenFrame < 0x20) {
             payload[0] = 0;
-            payload[1] = LE64(lastSeenFrame);
+            payload[1] = LE64(currentLastSeenFrame);
         }
         else {
-            payload[0] = LE64(lastSeenFrame - 0x20);
-            payload[1] = LE64(lastSeenFrame);
+            payload[0] = LE64(currentLastSeenFrame - 0x20);
+            payload[1] = LE64(currentLastSeenFrame);
         }
 
         payload[2] = 0;
