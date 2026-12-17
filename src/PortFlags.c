@@ -4,6 +4,14 @@
 // (LiTestClientConnectivity) and the STUN client (LiFindExternalAddressIP4) were removed
 // from this fork so that the library never contacts servers outside the LAN.
 
+#define VALID_PORT_FLAG_MASK (ML_PORT_FLAG_TCP_47984 | \
+                              ML_PORT_FLAG_TCP_47989 | \
+                              ML_PORT_FLAG_TCP_48010 | \
+                              ML_PORT_FLAG_UDP_47998 | \
+                              ML_PORT_FLAG_UDP_47999 | \
+                              ML_PORT_FLAG_UDP_48000 | \
+                              ML_PORT_FLAG_UDP_48010)
+
 #define PORT_FLAGS_MAX_COUNT 32
 
 unsigned int LiGetPortFlagsFromStage(int stage)
@@ -84,6 +92,8 @@ void LiStringifyPortFlags(unsigned int portFlags, const char* separator, char* o
     if (separator == NULL) {
         separator = "";
     }
+
+    portFlags &= VALID_PORT_FLAG_MASK;
 
     int offset = 0;
     for (int i = 0; i < PORT_FLAGS_MAX_COUNT; i++) {
