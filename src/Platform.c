@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "Limelight-internal.h"
+#if defined(LC_DARWIN)
+#include <pthread/qos.h>
+#endif
 #if defined(__vita__)
 #include <pthread.h>
 #include <psp2/kernel/processmgr.h>
@@ -199,6 +202,12 @@ void PltUnlockMutex(PLT_MUTEX* mutex) {
     LightLock_Unlock(mutex);
 #else
     pthread_mutex_unlock(mutex);
+#endif
+}
+
+void PltSetThreadInteractivePriority(void) {
+#if defined(LC_DARWIN)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 }
 

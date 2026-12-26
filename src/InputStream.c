@@ -29,7 +29,7 @@ static uint8_t currentPenToolType;
 #define MAX_INPUT_PACKET_SIZE 128
 #define INPUT_STREAM_TIMEOUT_SEC 10
 
-#define MAX_QUEUED_INPUT_PACKETS 150
+#define MAX_QUEUED_INPUT_PACKETS 512
 
 #define PAYLOAD_SIZE(x) BE32((x)->packet.header.size)
 #define PACKET_SIZE(x) (PAYLOAD_SIZE(x) + sizeof(uint32_t))
@@ -383,6 +383,8 @@ static void inputSendThreadProc(void* context) {
     PPACKET_HOLDER holder;
     uint32_t multiControllerMagicLE;
     uint32_t relMouseMagicLE;
+
+    PltSetThreadInteractivePriority();
 
     if (AppVersionQuad[0] >= 5) {
         multiControllerMagicLE = LE32(MULTI_CONTROLLER_MAGIC_GEN5);

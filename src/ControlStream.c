@@ -1706,6 +1706,8 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
 static void controlReceiveThreadFunc(void* context) {
     int err;
 
+    PltSetThreadInteractivePriority();
+
     // This is only used for ENet
     if (AppVersionQuad[0] < 5) {
         return;
